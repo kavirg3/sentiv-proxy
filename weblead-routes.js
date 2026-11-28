@@ -225,6 +225,7 @@ let _push = async (subs, payload) => {
   return sent;
 };
 router._setPush = (f) => { _push = f; };   // tests
+router._sendPush = (subs, payload) => _push(subs, payload);   // card-brief-routes.js uses the same sender
 
 // Kavir's layout picks (23 Nov 2026): a WhatsApp button that opens a chat with the person, no text
 // typed for him. Only cellphones take WhatsApp; a landline gets no WhatsApp button.
