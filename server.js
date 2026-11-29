@@ -17,6 +17,7 @@ app.use(express.json({ limit: "2mb", verify: (req, _res, buf) => { req.rawBody =
 app.use("/api/rewards/web-lead", cors({ origin: (req, cb) => cb(null, require("./weblead-routes").origins()), methods: ["POST"] }));
 app.use("/api/rewards/partner-apply", cors({ origin: (req, cb) => cb(null, require("./weblead-routes").origins()), methods: ["POST"] }));
 app.use("/api/rewards/card-brief", cors({ origin: (req, cb) => cb(null, require("./weblead-routes").origins()), methods: ["POST"] }));
+app.use("/api/rewards/dash", cors({ origin: (req, cb) => cb(null, require("./weblead-routes").origins()), methods: ["GET"] }));   // the client dashboard page (client-dash-routes.js)
 app.use("/api/rewards/referrer", cors({ origin: (req, cb) => cb(null, require("./weblead-routes").origins()), methods: ["POST"] }));
 app.use(cors({ origin: (process.env.ALLOWED_ORIGINS || "*").split(",") }));
 
@@ -74,6 +75,7 @@ const PUBLIC_ROUTES = [
   ["POST", /^\/api\/rewards\/partner-apply$/],
   ["POST", /^\/api\/rewards\/card-brief$/],   // the client card setup form (card-brief-routes.js): origin list + honeypot + limits
   ["POST", /^\/api\/rewards\/referrer$/],   // the website's Refer a business page: same origin list + honeypot + limits   // the website's Area Partner form: same origin list + honeypot + limits
+  ["GET", /^\/api\/rewards\/dash\/[^/]{1,80}\/[0-9a-f]{32}$/],   // the client's live dashboard: opened by its HMAC key (client-dash-routes.js)
   ["POST", /^\/api\/rewards\/web-lead$/],   // the Digital Rewards website form: origin list + honeypot + limits (weblead-routes.js)
   ["GET", /^\/api\/euphoria\/archive\/health$/],
   ["POST", /^\/api\/euphoria\/archive\/sweep$/],  // x-archive-secret (daily GitHub Action)
@@ -117,6 +119,7 @@ app.use("/api/push/snooze", require("./snooze-routes"));   // before /api/push: 
 app.use("/api/push", require("./push-routes"));
 app.use("/api/team", require("./team-routes"));
 app.use("/api/payfast", require("./payfast-routes"));       // Digital Rewards invoices + card payments (PAYFAST_* keys)
+app.use("/api/rewards", require("./client-dash-routes"));   // clients' live dashboards (Hub v368)
 app.use("/api/rewards", require("./card-brief-routes"));    // client card setup form → card briefs (29 Nov 2026)
 app.use("/api/rewards", require("./weblead-routes"));       // Digital Rewards website form → Hub leads (WEBLEAD_ORIGINS)
 app.use("/api/boomerang", require("./boomerang-routes"));   // Digital Rewards loyalty cards (BOOMERANG_API_KEY)   // owner invites that survive email link-scanners

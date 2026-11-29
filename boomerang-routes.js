@@ -603,3 +603,5 @@ router.post("/automations", async (req, res) => {
 
 module.exports = router;
 module.exports.cleanTemplate = cleanTemplate;
+// Shared with client-dash-routes.js (the client's live dashboard, Hub v368).
+module.exports.internals = { bm, keyFor, loadLead, isOwner, autoState, autoRow, autoStats, AUTO_IDS };
