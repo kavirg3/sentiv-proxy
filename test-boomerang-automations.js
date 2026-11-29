@@ -31,6 +31,7 @@ router._setFetch(async (url, opts = {}) => {
   if (p === "/templates/777" && m === "GET") return J(200, { data: { id: 777, mechanics: { stampsForReward: 10 } } });
   let mm;
   if ((mm = p.match(/^\/templates\/777\/autopushes\/(\w+)$/)) && m === "PATCH") { const b = builtIn.find((x) => x.type === mm[1]); Object.assign(b, JSON.parse(opts.body)); return J(200, { data: b }); }
+  if (p === "/templates/777/custom-autopushes" && m === "POST" && JSON.parse(opts.body).triggerClass === "RewardsAmountReachedTrigger") return J(403, { message: "Your tariff does not allow custom autopushes" });
   if (p === "/templates/777/custom-autopushes" && m === "POST") { const b = JSON.parse(opts.body); const x = { id: nextId++, ...b }; custom.push(x); return J(201, { data: x }); }
   if ((mm = p.match(/^\/templates\/777\/custom-autopushes\/(\d+)$/)) && m === "PATCH") { const x = custom.find((c) => c.id === Number(mm[1])); Object.assign(x, JSON.parse(opts.body)); return J(200, { data: x }); }
   if (p.startsWith("/pushes?")) return J(200, { data: [
@@ -78,6 +79,8 @@ router._setFetch(async (url, opts = {}) => {
     check("empty message refused when on", (await go("/automations", { body: { leadId: "L1", id: "birthday", on: true, message: "  " } })).status === 400);
     const off = await go("/automations", { body: { leadId: "L1", id: "reward", on: false } });
     check("turning off a push that doesn't exist makes nothing", off.status === 200 && !custom.some((c) => c.title === "Hub · reward"));
+    const tf = await (await go("/automations", { body: { leadId: "L1", id: "reward", on: true } })).json();
+    check("plan without custom pushes → plain message", /plan doesn't include custom automatic messages/.test(tf.error || ""), tf.error);
     check("unknown id refused", (await go("/automations", { body: { leadId: "L1", id: "nope" } })).status === 400);
   } finally { srv.close(); }
   console.log(fails.length ? `\n${fails.length} FAILED: ${fails.join("; ")}` : "\nALL PASS");

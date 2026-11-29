@@ -513,7 +513,11 @@ router.post("/automations", async (req, res) => {
       const r = c ? await bm(`/templates/${ctx.tid}/custom-autopushes/${c.id}`, { method: "PATCH", body: JSON.stringify(body) }, ctx.k)
         : on ? await bm(`/templates/${ctx.tid}/custom-autopushes`, { method: "POST", body: JSON.stringify({ ...body, title: `Hub · ${id}`, triggerClass: d.custom }) }, ctx.k)
           : { ok: true };
-      if (!r.ok) throw new Error(bmError(r, "Saving the automatic message"));
+      if (!r.ok) {
+        const raw = String((r.body && (r.body.message || r.body.error || (r.body.errors && JSON.stringify(r.body.errors)))) || "");
+        if (on && /tariff|plan|upgrade|not available|permission/i.test(raw)) throw Object.assign(new Error("This client's Boomerang plan doesn't include custom automatic messages. Move them to a plan that has them (Business), or use Come back, Review and Birthday, which every plan has."), { code: 409 });
+        throw new Error(bmError(r, "Saving the automatic message"));
+      }
     }
     console.log("boomerang automation", JSON.stringify({ lead: ctx.row.id, template: ctx.cs.templateId, id, on }));
     const after = await autoState(ctx);
