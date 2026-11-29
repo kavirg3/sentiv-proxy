@@ -25,6 +25,7 @@
 //                                           in with the sign-in link below, the client with "forgot password".
 //   GET  /api/boomerang/companies/:id/sso   one-hour sign-in link to that sub-account's dashboard
 //   GET/POST /api/boomerang/companies/:id/managers, DELETE …/managers/:mid   staff who scan (v362)
+//   GET/POST /api/boomerang/automations     the card's automatic pushes + 30-day results (v366)
 // ============================================================================
 const express = require("express");
 const crypto = require("crypto");
@@ -364,6 +365,160 @@ router.delete("/companies/:id/managers/:mid", async (req, res) => {
     if (!r.ok) throw new Error(bmError(r, "Removing the staff member"));
     console.log("boomerang manager removed", JSON.stringify({ company: id, manager: mid }));
     res.json({ ok: true });
+  } catch (e) { res.status(e.code && e.code < 500 ? e.code : 502).json({ error: String(e.message || e).slice(0, 400) }); }
+});
+
+// ---- automations (the card's automatic pushes) — Hub v366, 29 Nov 2026 -------------------------
+//   GET  /api/boomerang/automations?leadId=…   { items:[{id,on,message,n,sent}], stats:{sent,cameBack,rewards,days}, stampsForReward }
+//   POST /api/boomerang/automations            { leadId, id, on?, message?, n? } → the same shape for that one row
+// Each Hub row maps to Boomerang's own automatic pushes on the deal's card (lead.cardStrategy.templateId),
+// in the client's sub-account with its own key:
+//   welcome  custom CardInstalledTrigger        (sent a minute after they add the card)
+//   almost   custom StampsAmountReachedTrigger  value = stampsForReward - n   (n stamps away)
+//   reward   custom RewardsAmountReachedTrigger value = 1
+//   comeback built-in NextVisitReminder         period n days with no visit
+//   review   built-in Feedback                  period n hours after a visit (asks them to rate; the card's
+//                                               feedback link sends happy customers to Google)
+//   birthday built-in Birthday                  message only
+//   smart    built-in Rfm* (9)                  all on / all off together
+// Custom pushes the Hub made carry the title "Hub · <id>" so we find them again and never make a second.
+const AUTO = {
+  welcome: { custom: "CardInstalledTrigger", msg: "Welcome to the club! Show this card every visit to collect your stamps." },
+  almost: { custom: "StampsAmountReachedTrigger", n: 1, msg: "Nearly there! One more visit and your reward is yours." },
+  reward: { custom: "RewardsAmountReachedTrigger", msg: "Your reward is ready! Show your card on your next visit to claim it." },
+  comeback: { builtIn: "NextVisitReminder", n: 21, msg: "We miss you! Pop in soon, your card is waiting." },
+  review: { builtIn: "Feedback", n: 1, msg: "Thanks for visiting! Tell us how we did, it takes 10 seconds." },
+  birthday: { builtIn: "Birthday", msg: "Happy birthday! Pop in and celebrate with us." },
+  smart: { rfm: true },
+};
+const AUTO_IDS = Object.keys(AUTO);
+const cleanMsg = (m) => String(m == null ? "" : m).replace(/[<>\u0000-\u0009\u000b-\u001f]/g, " ").replace(/[ \t]+/g, " ").trim().slice(0, 300);
+const statsCache = new Map();   // templateId → { until, stats }
+async function autoCtx(req, res, leadId) {
+  const row = await guard(req, res, leadId);
+  if (!row) return null;
+  const cs = row.data.cardStrategy || {};
+  if (!cs.templateId) { res.status(400).json({ error: "Build the card first (step 3). Automations live on the card." }); return null; }
+  try {
+    const k = await keyFor(cs.companyId || "main");
+    return { row, cs, k, tid: encodeURIComponent(cs.templateId) };
+  } catch (e) { res.status(e.code && e.code < 500 ? e.code : 502).json({ error: String(e.message || e).slice(0, 400) }); return null; }
+}
+async function autoState(ctx) {
+  const [a, t] = await Promise.all([bm(`/templates/${ctx.tid}/autopushes`, {}, ctx.k), bm(`/templates/${ctx.tid}`, {}, ctx.k)]);
+  if (!a.ok || !a.body || !a.body.data) throw new Error(bmError(a, "Reading the card's automatic messages"));
+  const tpl = (t.ok && t.body && t.body.data) || {};
+  const spr = Number(tpl.mechanics && tpl.mechanics.stampsForReward) || 0;
+  return { builtIn: a.body.data.builtIn || [], custom: a.body.data.custom || [], spr };
+}
+const findCustom = (st, id) => st.custom.find((c) => c.title === `Hub · ${id}`) || null;
+function autoRow(st, id, sentBy) {
+  const d = AUTO[id];
+  let on = false, message = d.msg || "", n = d.n == null ? null : d.n, extra = {};
+  if (d.rfm) {
+    const rfm = st.builtIn.filter((b) => /^Rfm/.test(b.type));
+    on = rfm.length > 0 && rfm.some((b) => b.isActive); message = ""; extra = { count: rfm.length };
+  } else if (d.builtIn) {
+    const b = st.builtIn.find((x) => x.type === d.builtIn);
+    if (b) { on = !!b.isActive; message = b.message || message; if (n != null) n = Number(b.period) || n; }
+  } else {
+    const c = findCustom(st, id);
+    if (c) { on = !!c.enabled; message = c.message || message; if (id === "almost" && st.spr) n = Math.max(1, st.spr - (Number(c.value) || st.spr - 1)); }
+  }
+  return { id, on, message, n, sent: message && sentBy ? (sentBy.get(message) || 0) : 0, ...extra };
+}
+const ymd = (ms) => new Date(ms).toISOString().slice(0, 10);
+// Last 30 days: pushes sent automatically, customers who got one and then earned a stamp, rewards claimed.
+async function autoStats(ctx) {
+  const hit = statsCache.get(ctx.tid);
+  if (hit && hit.until > Date.now()) return hit.stats;
+  const since = Date.now() - 30 * 864e5;
+  const pushes = [];
+  for (let page = 1; page <= 5; page++) {
+    const r = await bm(`/pushes?templateId=${ctx.tid}&startDate=${ymd(since)}&itemsPerPage=1000&page=${page}`, {}, ctx.k);
+    if (!r.ok) break;
+    const rows = (r.body && r.body.data) || [];
+    pushes.push(...rows);
+    if (rows.length < 1000) break;
+  }
+  const auto = pushes.filter((p) => p && p.type === "auto");
+  const sentBy = new Map();
+  let sent = 0;
+  const firstTo = new Map();   // cardId → earliest auto push time
+  auto.forEach((p) => {
+    const n = Number(p.deliveredAmount) || 0; sent += n;
+    sentBy.set(p.message, (sentBy.get(p.message) || 0) + n);
+    const at = Date.parse(p.scheduledAt || p.createdAt);
+    if (p.cardId && at && (!firstTo.has(p.cardId) || at < firstTo.get(p.cardId))) firstTo.set(p.cardId, at);
+  });
+  let cameBack = 0;
+  if (firstTo.size) {
+    for (let page = 1; page <= 10; page++) {
+      const r = await bm(`/cards?templateId=${ctx.tid}&itemsPerPage=1000&page=${page}`, {}, ctx.k);
+      if (!r.ok) break;
+      const rows = (r.body && r.body.data) || [];
+      rows.forEach((c) => { const at = firstTo.get(c.id); const last = Date.parse(c.lastStampEarnedAt || ""); if (at && last && last > at && at <= Date.now()) cameBack++; });
+      if (rows.length < 1000) break;
+    }
+  }
+  let rewards = 0;
+  const rw = await bm(`/templates/${ctx.tid}/statistics/rewards?startDate=${ymd(since)}&endDate=${ymd(Date.now())}`, {}, ctx.k);
+  if (rw.ok) ((rw.body && rw.body.data) || []).forEach((x) => { rewards += Number(x.redeemed) || 0; });
+  const stats = { sent, cameBack, rewards, days: 30, sentBy };
+  statsCache.set(ctx.tid, { until: Date.now() + 10 * 60e3, stats });
+  return stats;
+}
+router.get("/automations", async (req, res) => {
+  const ctx = await autoCtx(req, res, String(req.query.leadId || ""));
+  if (!ctx) return;
+  try {
+    const st = await autoState(ctx);
+    let stats = null;
+    try { stats = await autoStats(ctx); } catch (_) { /* the rows still work without numbers */ }
+    res.json({ items: AUTO_IDS.map((id) => autoRow(st, id, stats && stats.sentBy)), stats: stats && { sent: stats.sent, cameBack: stats.cameBack, rewards: stats.rewards, days: stats.days }, stampsForReward: st.spr });
+  } catch (e) { res.status(502).json({ error: String(e.message || e).slice(0, 400) }); }
+});
+router.post("/automations", async (req, res) => {
+  const b = req.body || {};
+  const id = String(b.id || "");
+  if (!AUTO[id]) return res.status(400).json({ error: "Unknown automation." });
+  const ctx = await autoCtx(req, res, b.leadId);
+  if (!ctx) return;
+  const d = AUTO[id];
+  try {
+    const st = await autoState(ctx);
+    const prev = autoRow(st, id, null);
+    const on = typeof b.on === "boolean" ? b.on : prev.on;
+    const message = b.message !== undefined ? cleanMsg(b.message) : prev.message;
+    let n = b.n !== undefined ? Math.round(Number(b.n)) : prev.n;
+    if (on && !d.rfm && !message) return res.status(400).json({ error: "Write the message first." });
+    if (d.n != null) {
+      const max = id === "comeback" ? 365 : id === "review" ? 72 : Math.max(1, st.spr - 1);
+      if (!(n >= 1 && n <= max)) return res.status(400).json({ error: id === "comeback" ? "Pick between 1 and 365 days." : id === "review" ? "Pick between 1 and 72 hours." : `Pick between 1 and ${max} stamps.` });
+    }
+    if (d.rfm) {
+      for (const x of st.builtIn.filter((x) => /^Rfm/.test(x.type))) {
+        const r = await bm(`/templates/${ctx.tid}/autopushes/${x.type}`, { method: "PATCH", body: JSON.stringify({ isActive: on }) }, ctx.k);
+        if (!r.ok) throw new Error(bmError(r, "Saving the smart nudges"));
+      }
+    } else if (d.builtIn) {
+      const body = { isActive: on, ...(message ? { message } : {}), ...(d.n != null ? { period: n } : {}) };
+      const r = await bm(`/templates/${ctx.tid}/autopushes/${d.builtIn}`, { method: "PATCH", body: JSON.stringify(body) }, ctx.k);
+      if (!r.ok) throw new Error(bmError(r, "Saving the automatic message"));
+    } else {
+      if (id === "almost" && !st.spr) return res.status(400).json({ error: "This card has no stamp count, so 'almost there' can't work on it." });
+      const value = id === "almost" ? st.spr - n : id === "reward" ? 1 : 0;
+      const c = findCustom(st, id);
+      const body = { message: message || d.msg, enabled: on, timeUnit: 1, delay: 1, value };
+      const r = c ? await bm(`/templates/${ctx.tid}/custom-autopushes/${c.id}`, { method: "PATCH", body: JSON.stringify(body) }, ctx.k)
+        : on ? await bm(`/templates/${ctx.tid}/custom-autopushes`, { method: "POST", body: JSON.stringify({ ...body, title: `Hub · ${id}`, triggerClass: d.custom }) }, ctx.k)
+          : { ok: true };
+      if (!r.ok) throw new Error(bmError(r, "Saving the automatic message"));
+    }
+    console.log("boomerang automation", JSON.stringify({ lead: ctx.row.id, template: ctx.cs.templateId, id, on }));
+    const after = await autoState(ctx);
+    const hit = statsCache.get(ctx.tid);
+    res.json({ ok: true, item: autoRow(after, id, hit && hit.stats.sentBy) });
   } catch (e) { res.status(e.code && e.code < 500 ? e.code : 502).json({ error: String(e.message || e).slice(0, 400) }); }
 });
 
