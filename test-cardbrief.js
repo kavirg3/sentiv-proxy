@@ -56,6 +56,11 @@ const good = (o = {}) => ({ business: "Sola <b>Gratia</b>", contact: "Thandi", w
   check("per-rand needs the amount", /rand/.test(buildBrief(good({ earnOn: "spend" }), now).error || ""));
   check("consent required", /consent/.test(buildBrief(good({ consent: false }), now).error || ""));
   check("unknown card type → unsure", buildBrief(good({ cardType: "lottery" }), now).brief.card.type === "unsure");
+  const st = buildBrief(good({ staffList: [{ name: "Zoe", email: "Zoe@Sola.test", phone: "0821112222" }, { name: "", email: "" }, { name: "Dup", email: "zoe@sola.test" }, { name: "Sam", email: "sam@sola.test" }] }), now).brief;
+  check("staff list cleaned: blank + duplicate dropped, email lower-cased, phone tidied", st.staffList.length === 2 && st.staffList[0].email === "zoe@sola.test" && st.staffList[0].phone === "082 111 2222" && st.staff === 2, JSON.stringify(st.staffList));
+  check("staff row without a name refused", /name/.test(buildBrief(good({ staffList: [{ name: "", email: "a@b.co" }] }), now).error || ""));
+  check("staff row with a bad email refused", /valid email for Bo/.test(buildBrief(good({ staffList: [{ name: "Bo", email: "nope" }] }), now).error || ""));
+  check("no staff list still fine", Array.isArray(g.brief.staffList) && g.brief.staffList.length === 0);
   const s = briefStrategy(g.brief);
   check("strategy names reward", /8 stamps = Free coffee/.test(s), s);
   check("strategy has colours + birthday + goals", /#8B4A2B/.test(s) && /Birthday gift: Free muffin/.test(s) && /quiet days Mon/.test(s));

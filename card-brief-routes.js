@@ -111,12 +111,24 @@ function buildBrief(body, now) {
   };
   const goals = { goals: pickMany(b.goals, GOALS), quietDays: pickMany(b.quietDays, DAYS), avgSpend: num(b.avgSpend, 1, 1000000), perDay: num(b.perDay, 1, 100000), push: one(b.push, 200), notes: clean(b.notes, 1000) };
   if (!(b.consent === true || b.consent === "on" || b.consent === "true")) return { error: "Please tick the consent box." };
+  // v363 — the people who will scan at the till: [{name, email, phone}], up to 20. A row needs a name and a valid email.
+  const staffIn = Array.isArray(b.staffList) ? b.staffList.slice(0, 20) : [];
+  const staffList = [], seen = new Set();
+  for (const r of staffIn) {
+    const x = r && typeof r === "object" ? r : {};
+    const name = one(x.name, 80), em = one(x.email, 120).toLowerCase(), ph = wl.saPhone(x.phone);
+    if (!name && !em) continue;
+    if (name.length < 2) return { error: "Please give each staff member a name." };
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(em)) return { error: `Please enter a valid email for ${name}.` };
+    if (seen.has(em)) continue;
+    seen.add(em); staffList.push({ name, email: em, phone: ph || "" });
+  }
   const day = sastDay(now);
   const id = `${day}-${crypto.createHash("sha256").update(`${phone}|${business.toLowerCase()}`).digest("hex").slice(0, 12)}`;
   const page = (one(b.page, 80).match(/^\/[a-z0-9\-./]*$/i) || [""])[0];
   const brief = {
     id, at: now, day, leadId: String(b.d || "").replace(/[^A-Za-z0-9_\-]/g, "").slice(0, 60),
-    business, contact, phone, email, type, branches: num(b.branches, 1, 500) || 1, staff: num(b.staff, 1, 500) || 1,
+    business, contact, phone, email, type, branches: num(b.branches, 1, 500) || 1, staff: Math.max(num(b.staff, 1, 500) || 1, staffList.length), staffList,
     look: { bg: HEX(b.colorBg, "#5B49E0"), text: HEX(b.colorText, "#FFFFFF"), logo: `${id}-logo.png`, cover: cover ? `${id}-cover.jpg` : "" },
     card, extras, details, goals: goals,
     consent: `Card setup form${page ? ` (${page})` : ""}, ${dmy(day)} — ticked the POPIA consent box`,
