@@ -25,7 +25,7 @@
 //                                           in with the sign-in link below, the client with "forgot password".
 //   GET  /api/boomerang/companies/:id/sso   one-hour sign-in link to that sub-account's dashboard
 //   GET/POST /api/boomerang/companies/:id/managers, DELETE …/managers/:mid   staff who scan (v362)
-//   GET/POST /api/boomerang/automations     the card's automatic pushes + 30-day results (v366)
+//   GET/POST /api/boomerang/automations     the card's automatic pushes + 30-day results (v366; +unclaimed/restart/referral v367)
 // ============================================================================
 const express = require("express");
 const crypto = require("crypto");
@@ -390,6 +390,13 @@ const AUTO = {
   review: { builtIn: "Feedback", n: 1, msg: "Thanks for visiting! Tell us how we did, it takes 10 seconds." },
   birthday: { builtIn: "Birthday", msg: "Happy birthday! Pop in and celebrate with us." },
   smart: { rfm: true },
+  // v367 — three more, 29 Nov 2026
+  //   unclaimed  workflow "Hub · unclaimed · <templateId>": reward earned → wait n days → still unused? → push
+  //   restart    custom RewardsUsedAmountReachedTrigger ×3 (values 1, 2, 3): after each of their first 3 rewards
+  //   referral   built-in Referral push + the card's referralProgram (n stamps/points for both people)
+  unclaimed: { workflow: true, n: 3, msg: "Your reward is still waiting for you! Pop in and claim it before you forget." },
+  restart: { customMany: "RewardsUsedAmountReachedTrigger", values: [1, 2, 3], msg: "Enjoy your reward! Your next card has already started, see you soon." },
+  referral: { builtIn: "Referral", referral: true, n: 1, msg: "Bring a friend! Share your card and you both get a free stamp when they join. The link is on the back of your card." },
 };
 const AUTO_IDS = Object.keys(AUTO);
 const cleanMsg = (m) => String(m == null ? "" : m).replace(/[<>\u0000-\u0009\u000b-\u001f]/g, " ").replace(/[ \t]+/g, " ").trim().slice(0, 300);
@@ -409,13 +416,50 @@ async function autoState(ctx) {
   if (!a.ok || !a.body || !a.body.data) throw new Error(bmError(a, "Reading the card's automatic messages"));
   const tpl = (t.ok && t.body && t.body.data) || {};
   const spr = Number(tpl.mechanics && tpl.mechanics.stampsForReward) || 0;
-  return { builtIn: a.body.data.builtIn || [], custom: a.body.data.custom || [], spr };
+  let workflows = [];
+  const w = await bm(`/workflows?itemsPerPage=200`, {}, ctx.k);
+  if (w.ok) workflows = ((w.body && w.body.data) || []).filter((x) => x && x.status !== "deleted");
+  return { builtIn: a.body.data.builtIn || [], custom: a.body.data.custom || [], spr, tpl, workflows, wfOk: w.ok, tid: ctx.tid };
+}
+const wfName = (st) => `Hub · unclaimed · ${decodeURIComponent(st.tid)}`;
+const findWf = (st) => st.workflows.find((x) => x.name === wfName(st)) || null;
+const refUnit = (st) => (st.tpl && st.tpl.type && st.tpl.type !== "stamp" ? "points" : "stamps");
+function wfDefinition(tid, days, message) {
+  return {
+    startTransitionRefId: "wait",
+    event: { trigger: "rewardsAmountReached", parameters: { templateId: Number(decodeURIComponent(tid)), threshold: 1 } },
+    transitions: [
+      { refId: "wait", action: "delay", parameters: { delayMinutes: days * 1440 }, next: "check" },
+      { refId: "check", action: "condition", conditions: [[{ filterName: "NumberRewardsUnused", operator: "gt", value: "0" }]], trueNext: "push" },
+      { refId: "push", action: "sendPush", parameters: { message } },
+    ],
+  };
 }
 const findCustom = (st, id) => st.custom.find((c) => c.title === `Hub · ${id}`) || null;
 function autoRow(st, id, sentBy) {
   const d = AUTO[id];
   let on = false, message = d.msg || "", n = d.n == null ? null : d.n, extra = {};
-  if (d.rfm) {
+  if (d.workflow) {
+    const wf = findWf(st);
+    if (wf) {
+      on = wf.status === "active";
+      const tr = (wf.definition && wf.definition.transitions) || [];
+      const push = tr.find((x) => x.action === "sendPush"), wait = tr.find((x) => x.action === "delay");
+      if (push && push.parameters && push.parameters.message) message = push.parameters.message;
+      if (wait && wait.parameters && Number(wait.parameters.delayMinutes)) n = Math.max(1, Math.round(Number(wait.parameters.delayMinutes) / 1440));
+    }
+  } else if (d.customMany) {
+    const c = st.custom.find((x) => x.title === `Hub · ${id} · ${d.values[0]}`);
+    if (c) { on = !!c.enabled; message = c.message || message; }
+  } else if (d.referral) {
+    const b = st.builtIn.find((x) => x.type === d.builtIn);
+    const rp = (st.tpl && st.tpl.referralProgram) || {};
+    on = !!(b && b.isActive && rp.enabled);
+    if (b && b.message) message = b.message;
+    const unit = refUnit(st);
+    n = Number(rp.referrer && rp.referrer[unit]) || d.n;
+    extra = { unit };
+  } else if (d.rfm) {
     const rfm = st.builtIn.filter((b) => /^Rfm/.test(b.type));
     on = rfm.length > 0 && rfm.some((b) => b.isActive); message = ""; extra = { count: rfm.length };
   } else if (d.builtIn) {
@@ -493,10 +537,41 @@ router.post("/automations", async (req, res) => {
     let n = b.n !== undefined ? Math.round(Number(b.n)) : prev.n;
     if (on && !d.rfm && !message) return res.status(400).json({ error: "Write the message first." });
     if (d.n != null) {
-      const max = id === "comeback" ? 365 : id === "review" ? 72 : Math.max(1, st.spr - 1);
-      if (!(n >= 1 && n <= max)) return res.status(400).json({ error: id === "comeback" ? "Pick between 1 and 365 days." : id === "review" ? "Pick between 1 and 72 hours." : `Pick between 1 and ${max} stamps.` });
+      const max = id === "comeback" ? 365 : id === "review" ? 72 : id === "unclaimed" ? 60 : id === "referral" ? 10 : Math.max(1, st.spr - 1);
+      if (!(n >= 1 && n <= max)) return res.status(400).json({ error: id === "comeback" ? "Pick between 1 and 365 days." : id === "review" ? "Pick between 1 and 72 hours." : id === "unclaimed" ? "Pick between 1 and 60 days." : id === "referral" ? "Pick between 1 and 10." : `Pick between 1 and ${max} stamps.` });
     }
-    if (d.rfm) {
+    const planMsg = (r, what) => {
+      const raw = String((r.body && (r.body.message || r.body.error || (r.body.errors && JSON.stringify(r.body.errors)))) || "");
+      if (on && /tariff|plan|upgrade|not available|permission/i.test(raw)) return Object.assign(new Error(`This client's Boomerang plan doesn't include ${what}. Move them to a plan that has it (Business).`), { code: 409 });
+      return new Error(bmError(r, "Saving the automatic message"));
+    };
+    if (d.workflow) {
+      if (!st.wfOk) throw new Error("Couldn't read this client's Boomerang workflows. Try again in a minute.");
+      const wf = findWf(st);
+      const body = { name: wfName(st), definition: wfDefinition(ctx.tid, n, message || d.msg) };
+      let r;
+      if (wf) {
+        r = await bm(`/workflows/${encodeURIComponent(wf.id)}`, { method: "PUT", body: JSON.stringify({ ...body, activate: on }) }, ctx.k);
+        if (r.ok && !on && wf.status === "active") r = await bm(`/workflows/${encodeURIComponent(wf.id)}/pause`, { method: "POST", body: "{}" }, ctx.k);
+      } else r = on ? await bm(`/workflows`, { method: "POST", body: JSON.stringify({ ...body, activate: true }) }, ctx.k) : { ok: true };
+      if (!r.ok) throw planMsg(r, "workflows");
+    } else if (d.customMany) {
+      for (const v of d.values) {
+        const c = st.custom.find((x) => x.title === `Hub · ${id} · ${v}`);
+        const body = { message: message || d.msg, enabled: on, timeUnit: 1, delay: 1, value: v };
+        const r = c ? await bm(`/templates/${ctx.tid}/custom-autopushes/${c.id}`, { method: "PATCH", body: JSON.stringify(body) }, ctx.k)
+          : on ? await bm(`/templates/${ctx.tid}/custom-autopushes`, { method: "POST", body: JSON.stringify({ ...body, title: `Hub · ${id} · ${v}`, triggerClass: d.customMany }) }, ctx.k)
+            : { ok: true };
+        if (!r.ok) throw planMsg(r, "custom automatic messages");
+      }
+    } else if (d.referral) {
+      const unit = refUnit(st);
+      const gift = { stamps: unit === "stamps" ? n : 0, points: unit === "points" ? n : 0 };
+      const t = await bm(`/templates/${ctx.tid}`, { method: "PATCH", body: JSON.stringify({ name: st.tpl.name, type: st.tpl.type, referralProgram: { enabled: on, referrer: gift, referral: gift } }) }, ctx.k);
+      if (!t.ok) throw new Error(bmError(t, "Saving the bring-a-friend gift on the card"));
+      const r = await bm(`/templates/${ctx.tid}/autopushes/${d.builtIn}`, { method: "PATCH", body: JSON.stringify({ isActive: on, ...(message ? { message } : {}) }) }, ctx.k);
+      if (!r.ok) throw new Error(bmError(r, "Saving the automatic message"));
+    } else if (d.rfm) {
       for (const x of st.builtIn.filter((x) => /^Rfm/.test(x.type))) {
         const r = await bm(`/templates/${ctx.tid}/autopushes/${x.type}`, { method: "PATCH", body: JSON.stringify({ isActive: on }) }, ctx.k);
         if (!r.ok) throw new Error(bmError(r, "Saving the smart nudges"));
