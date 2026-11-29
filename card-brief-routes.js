@@ -6,6 +6,8 @@
 //   POST /api/rewards/card-brief            public — the website form (origin list, honeypot, limits)
 //   GET  /api/rewards/card-briefs           owner — every brief, newest first (short rows)
 //   GET  /api/rewards/card-briefs/:id       owner — one brief + signed links to its logo/photo + ready strategy text
+//   POST /api/rewards/card-briefs           owner — the owner fills the same form in the Hub for the client (Hub v365):
+//                                           same checks, logo optional, no push, the Hub tags its own deal
 //
 // Saved in the private "backups" bucket: card-briefs/<id>.json, <id>-logo.png, <id>-cover.jpg.
 // id = <SAST day>-<sha12(phone|business)>, so a client who sends again the same day replaces their answers.
@@ -61,7 +63,7 @@ function picture(v, kinds, maxBytes) {
 }
 
 // Pure — the tests call it. Returns { brief, logo, cover } or { error }.
-function buildBrief(body, now) {
+function buildBrief(body, now, opts = {}) {
   const b = body && typeof body === "object" && !Array.isArray(body) ? body : {};
   const business = one(b.business, 80), contact = one(b.contact, 80), phone = wl.saPhone(b.whatsapp);
   const email = one(b.email, 120).toLowerCase(), type = pick(one(b.type, 40), BIZ_TYPES);
@@ -70,8 +72,8 @@ function buildBrief(body, now) {
   if (!phone) return { error: "Please enter a valid South African WhatsApp number." };
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return { error: "Please enter a valid email address." };
   if (!type) return { error: "Please choose your type of business." };
-  const logo = picture(b.logo, ["png"], 1200 * 1024);
-  if (!logo) return { error: "Please add your logo again (PNG or JPG)." };
+  const logo = b.logo || !opts.byOwner ? picture(b.logo, ["png"], 1200 * 1024) : null;
+  if (!logo && !(opts.byOwner && !b.logo)) return { error: "Please add your logo again (PNG or JPG)." };
   const cover = b.cover ? picture(b.cover, ["jpeg"], 800 * 1024) : null;
   if (b.cover && !cover) return { error: "That cover photo didn't come through. Please add it again or leave it out." };
   const cardType = pick(one(b.cardType, 20), CARD_TYPES) || "unsure";
@@ -110,7 +112,7 @@ function buildBrief(body, now) {
     instagram: one(b.instagram, 100), facebook: one(b.facebook, 200), google: /^https:\/\/[^\s]+$/i.test(google) ? google : "", terms: clean(b.terms, 500),
   };
   const goals = { goals: pickMany(b.goals, GOALS), quietDays: pickMany(b.quietDays, DAYS), avgSpend: num(b.avgSpend, 1, 1000000), perDay: num(b.perDay, 1, 100000), push: one(b.push, 200), notes: clean(b.notes, 1000) };
-  if (!(b.consent === true || b.consent === "on" || b.consent === "true")) return { error: "Please tick the consent box." };
+  if (!(b.consent === true || b.consent === "on" || b.consent === "true")) return { error: opts.byOwner ? "Please tick the box to say the client agreed." : "Please tick the consent box." };
   // v363 — the people who will scan at the till: [{name, email, phone}], up to 20. A row needs a name and a valid email.
   const staffIn = Array.isArray(b.staffList) ? b.staffList.slice(0, 20) : [];
   const staffList = [], seen = new Set();
@@ -129,9 +131,11 @@ function buildBrief(body, now) {
   const brief = {
     id, at: now, day, leadId: String(b.d || "").replace(/[^A-Za-z0-9_\-]/g, "").slice(0, 60),
     business, contact, phone, email, type, branches: num(b.branches, 1, 500) || 1, staff: Math.max(num(b.staff, 1, 500) || 1, staffList.length), staffList,
-    look: { bg: HEX(b.colorBg, "#5B49E0"), text: HEX(b.colorText, "#FFFFFF"), logo: `${id}-logo.png`, cover: cover ? `${id}-cover.jpg` : "" },
+    look: { bg: HEX(b.colorBg, "#5B49E0"), text: HEX(b.colorText, "#FFFFFF"), logo: logo ? `${id}-logo.png` : "", cover: cover ? `${id}-cover.jpg` : "" },
     card, extras, details, goals: goals,
-    consent: `Card setup form${page ? ` (${page})` : ""}, ${dmy(day)} — ticked the POPIA consent box`,
+    consent: opts.byOwner ? `Filled in by ${opts.byOwner} in the Sentiv Hub for the client, ${dmy(day)} — client's agreement confirmed (POPIA)`
+      : `Card setup form${page ? ` (${page})` : ""}, ${dmy(day)} — ticked the POPIA consent box`,
+    ...(opts.byOwner ? { filledBy: opts.byOwner } : {}),
   };
   return { brief, logo, cover };
 }
@@ -140,7 +144,7 @@ function buildBrief(body, now) {
 const EARN_TXT = { visit: "every visit", purchase: "every item bought" };
 function briefStrategy(x) {
   const c = x.card || {}, e = x.extras || {}, d = x.details || {}, g = x.goals || {}, L = [];
-  L.push(`${x.type}. ${x.branches > 1 ? `${x.branches} branches. ` : ""}Filled in by ${x.contact} on ${dmy(x.day)}.`);
+  L.push(`${x.type}. ${x.branches > 1 ? `${x.branches} branches. ` : ""}Filled in by ${x.filledBy ? `${x.filledBy} for ${x.contact}` : x.contact} on ${dmy(x.day)}.`);
   if (c.type === "stamp") L.push(`Stamp card: 1 stamp for ${c.earnOn === "spend" ? `every R${c.earnSpend} spent` : EARN_TXT[c.earnOn] || "every visit"}${c.minSpend ? ` (minimum spend R${c.minSpend})` : ""}. ${c.rewardAt} stamps = ${c.reward}.`);
   if (c.type === "points") L.push(`Points card: ${c.pointsPer10} point${c.pointsPer10 === 1 ? "" : "s"} for every R10 spent. ${c.pointsAt} points = ${c.reward}.`);
   if (c.type === "cashback") L.push(`Cashback card: ${c.pct}% back${c.minSpend ? ` on spends over R${c.minSpend}` : ""}.`);
@@ -273,7 +277,27 @@ async function signed(path) {
   const s = j && (j.signedURL || j.signedUrl);
   return s ? `${SB_URL()}/storage/v1${s.startsWith("/") ? "" : "/"}${s}` : "";
 }
-const short = (x) => ({ id: x.id, at: x.at, business: x.business, contact: x.contact, phone: x.phone, leadId: x.leadId || "", cardType: x.card && x.card.type });
+const short = (x) => ({ id: x.id, at: x.at, business: x.business, contact: x.contact, phone: x.phone, leadId: x.leadId || "", cardType: x.card && x.card.type, ...(x.filledBy ? { filledBy: x.filledBy } : {}) });
+// v365 — the owner fills the form in the Hub on the client's behalf. Same checks as the website, but the logo is
+// optional, nothing is pushed, and the Hub tags its own deal (it holds the deal; a server PATCH here would race it).
+router.post("/card-briefs", async (req, res) => {
+  try {
+    if (!SB_URL() || !SB_SERVICE()) return res.status(503).json({ error: "Not set up." });
+    if (!(await ownerOnly(req, res))) return;
+    if (req.rawBody && req.rawBody.length > MAX_BODY) return res.status(413).json({ error: "The pictures are too big. Please use smaller ones." });
+    const body = req.body || {};
+    const by = one(body.filledBy, 60) || "the owner";
+    const built = buildBrief(body, _now(), { byOwner: by });
+    if (built.error) return res.status(400).json({ error: built.error });
+    const { brief, logo, cover } = built;
+    if (logo) { const lr = await put(brief.look.logo, logo.buf, logo.type); if (!lr.ok) return res.status(502).json({ error: "Could not save the logo. Please try again." }); }
+    if (cover) { const cr = await put(brief.look.cover, cover.buf, cover.type); if (!cr.ok) brief.look.cover = ""; }
+    const jr = await put(`${brief.id}.json`, Buffer.from(JSON.stringify(brief)), "application/json");
+    if (!jr.ok) return res.status(502).json({ error: "Could not save the answers. Please try again." });
+    console.log("card-brief saved by owner", JSON.stringify({ id: brief.id, lead: brief.leadId || null }));
+    res.json({ ok: true, id: brief.id, at: brief.at, strategy: briefStrategy(brief) });
+  } catch (e) { console.error("card-brief owner save error", e.message); res.status(502).json({ error: "Could not save the card form." }); }
+});
 router.get("/card-briefs", async (req, res) => {
   try {
     if (!SB_URL() || !SB_SERVICE()) return res.status(503).json({ error: "Not set up." });

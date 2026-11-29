@@ -115,6 +115,29 @@ const good = (o = {}) => ({ business: "Sola <b>Gratia</b>", contact: "Thandi", w
     const one = await (await fetch(`${base}/card-briefs/${id}`, { headers: { "x-test-user": "u-owner" } })).json();
     check("owner reads one with signed logo link + strategy", one.ok && /^https:\/\/sb\.test\/storage\/v1\/object\/sign\/backups\/card-briefs\/.+-logo\.png\?token=t$/.test(one.logoUrl) && /Free coffee/.test(one.strategy), one.logoUrl);
     check("path tricks refused", (await fetch(`${base}/card-briefs/..%2Fx`, { headers: { "x-test-user": "u-owner" } })).status === 400);
+    // v365 — the owner fills the form in the Hub for the client
+    const ownerPost = (body, user = "u-owner") => fetch(`${base}/card-briefs`, { method: "POST", headers: { "Content-Type": "application/json", ...(user ? { "x-test-user": user } : {}) }, body: JSON.stringify(body) });
+    check("owner save: needs sign-in", (await ownerPost(good(), null)).status === 401);
+    check("owner save: agent refused", (await ownerPost(good(), "u-agent")).status === 403);
+    patches.length = 0; pushes.length = 0;
+    const before = Object.keys(files).length;
+    const os = await ownerPost(good({ logo: "", cover: "", whatsapp: "072 222 3333", business: "Yournique Nail Bar", d: "Lnail", filledBy: "Kavir", website: "spam" }));
+    const oj = await os.json();
+    check("owner save: no logo needed, honeypot ignored, returns id + strategy", os.status === 200 && oj.ok && /^\d{4}-\d{2}-\d{2}-[0-9a-f]{12}$/.test(oj.id) && /Filled in by Kavir for Thandi/.test(oj.strategy), JSON.stringify(oj).slice(0, 160));
+    const ob = JSON.parse(files[`card-briefs/${oj.id}.json`].toString());
+    check("owner save: brief marked, linked to the deal, no logo file", ob.filledBy === "Kavir" && ob.leadId === "Lnail" && ob.look.logo === "" && /Filled in by Kavir in the Sentiv Hub/.test(ob.consent) && Object.keys(files).length === before + 1);
+    await new Promise((z) => setTimeout(z, 30));
+    check("owner save: no push, no server-side deal patch", pushes.length === 0 && patches.length === 0);
+    const ow = await ownerPost(good({ logo: PNG, whatsapp: "072 222 3334", filledBy: "Kavir" }));
+    const owj = await ow.json();
+    check("owner save: logo kept when given", ow.status === 200 && !!files[`card-briefs/${owj.id}-logo.png`]);
+    const oc = await ownerPost(good({ consent: false, filledBy: "Kavir" }));
+    check("owner save: needs the client's agreement", oc.status === 400 && /client agreed/.test((await oc.json()).error));
+    check("owner save: bad card still refused", (await ownerPost(good({ reward: "", filledBy: "Kavir" }))).status === 400);
+    const ol = await (await fetch(`${base}/card-briefs`, { headers: { "x-test-user": "u-owner" } })).json();
+    check("owner save: list shows who filled it in", ol.briefs.some((b) => b.id === oj.id && b.filledBy === "Kavir"));
+    const or1 = await (await fetch(`${base}/card-briefs/${oj.id}`, { headers: { "x-test-user": "u-owner" } })).json();
+    check("owner save: read has no logo link", or1.ok && or1.logoUrl === "");
   } finally { srv.close(); }
   console.log(fails.length ? `\n${fails.length} FAILED: ${fails.join("; ")}` : "\nALL PASS");
   process.exit(fails.length ? 1 : 0);
