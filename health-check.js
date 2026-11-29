@@ -130,6 +130,8 @@ async function proxy() {
   const cbPost = await get(`${PROXY}/api/rewards/card-brief`, { method: "POST", headers: { "Content-Type": "application/json", Origin: "https://not-our-website.example" },
     body: JSON.stringify({ business: "Health Check", contact: "Health Check", whatsapp: "0820000000", consent: true }) });
   check("Website form", "another website cannot send a card setup form", wlRefused(cbPost), `HTTP ${cbPost.status}`);
+  const mgList = await get(`${PROXY}/api/boomerang/companies/main/managers`);
+  check("Website form", "client staff (Boomerang managers) cannot be read without signing in", mgList.status === 401, `HTTP ${mgList.status}`);
   const cbList = await get(`${PROXY}/api/rewards/card-briefs`);
   check("Website form", "card setup forms cannot be read without signing in", cbList.status === 401, `HTTP ${cbList.status}`);
   const paList = await get(`${PROXY}/api/rewards/partner-apps`);

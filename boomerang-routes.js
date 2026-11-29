@@ -24,6 +24,7 @@
 //                                           made here and never returned or logged; the owner gets
 //                                           in with the sign-in link below, the client with "forgot password".
 //   GET  /api/boomerang/companies/:id/sso   one-hour sign-in link to that sub-account's dashboard
+//   GET/POST /api/boomerang/companies/:id/managers, DELETE …/managers/:mid   staff who scan (v362)
 // ============================================================================
 const express = require("express");
 const crypto = require("crypto");
@@ -304,6 +305,66 @@ router.get("/companies/:id/sso", async (req, res) => {
     if (!r.ok || !r.body || !r.body.data || !r.body.data.link) throw new Error(bmError(r, "Getting the sign-in link"));
     res.json({ link: r.body.data.link });
   } catch (e) { res.status(502).json({ error: e.message }); }
+});
+
+// ---- managers (staff who scan cards) inside a sub-account — Hub v362, 29 Nov 2026 ----------------
+//   GET    /api/boomerang/companies/:id/managers          { managers:[{id,fullName,email,phone,isActive,locationId}], locations:[{id,name}] }
+//   POST   /api/boomerang/companies/:id/managers          { fullName, email, phone?, locationId? } → Boomerang emails them a sign-in link
+//   DELETE /api/boomerang/companies/:id/managers/:mid
+// :id is a sub-account id or "main". Built with that sub-account's own key, so it lands in the client's account.
+// No password is ever set or seen here: Boomerang makes one and emails it with the link.
+const coIdOk = (id) => id === "main" || /^\d+$/.test(id);
+const mgrOut = (m) => ({ id: m.id, fullName: m.fullName || "", email: m.email || "", phone: m.phone || "", isActive: m.isActive !== false, locationId: m.locationId || null });
+const mgrError = (r, what) => {
+  const raw = String((r && r.body && (r.body.message || r.body.error || (r.body.errors && JSON.stringify(r.body.errors)))) || "");
+  if (/limit/i.test(raw)) return "This client's plan has no free staff seats. Remove someone, or move them to a plan with more managers.";
+  if (/already/i.test(raw)) return "That email or phone already has a login in Boomerang. Use a different email.";
+  return bmError(r, what);
+};
+router.get("/companies/:id/managers", async (req, res) => {
+  if (!(await guard(req, res))) return;
+  const id = String(req.params.id || "");
+  if (!coIdOk(id)) return res.status(400).json({ error: "Pick a sub-account first." });
+  try {
+    const k = await keyFor(id);
+    const [m, l] = await Promise.all([bm("/managers?itemsPerPage=100", {}, k), bm("/locations?itemsPerPage=100", {}, k)]);
+    if (!m.ok) throw new Error(bmError(m, "Listing staff"));
+    res.json({ managers: ((m.body && m.body.data) || []).map(mgrOut), locations: l.ok ? ((l.body && l.body.data) || []).map((x) => ({ id: x.id, name: x.name || x.address || `Branch ${x.id}` })) : [] });
+  } catch (e) { res.status(e.code && e.code < 500 ? e.code : 502).json({ error: String(e.message || e).slice(0, 400) }); }
+});
+router.post("/companies/:id/managers", async (req, res) => {
+  if (!(await guard(req, res))) return;
+  const id = String(req.params.id || "");
+  if (!coIdOk(id)) return res.status(400).json({ error: "Pick a sub-account first." });
+  const b = req.body || {};
+  const fullName = String(b.fullName || "").replace(/[<>\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+  const email = String(b.email || "").trim().toLowerCase().slice(0, 120);
+  const digits = String(b.phone || "").replace(/\D/g, "");
+  const phone = digits ? (digits.startsWith("27") ? digits : digits.startsWith("0") && digits.length === 10 ? `27${digits.slice(1)}` : digits) : "";
+  const locationId = Number(b.locationId) > 0 ? Number(b.locationId) : 0;
+  if (fullName.length < 2) return res.status(400).json({ error: "Enter the person's name." });
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(email)) return res.status(400).json({ error: "Enter their email. Boomerang sends their login link there." });
+  if (phone && !/^27\d{9}$/.test(phone)) return res.status(400).json({ error: "That phone number doesn't look South African. Leave it empty or use 082 123 4567." });
+  try {
+    const k = await keyFor(id);
+    const body = { fullName, email, isActive: true, sendRegistrationEmail: true, countryCode: "ZA", timezone: "Africa/Johannesburg", dateFormat: "DD/MM/YYYY", language: "en", ...(phone ? { phone } : {}), ...(locationId ? { locationId } : {}) };
+    const r = await bm("/managers", { method: "POST", body: JSON.stringify(body) }, k);
+    if (!r.ok || !r.body || !r.body.data) throw new Error(mgrError(r, "Adding the staff member"));
+    console.log("boomerang manager added", JSON.stringify({ company: id, manager: r.body.data.id }));
+    res.json({ ok: true, manager: mgrOut(r.body.data) });
+  } catch (e) { res.status(e.code && e.code < 500 ? e.code : 502).json({ error: String(e.message || e).slice(0, 400) }); }
+});
+router.delete("/companies/:id/managers/:mid", async (req, res) => {
+  if (!(await guard(req, res))) return;
+  const id = String(req.params.id || ""), mid = String(req.params.mid || "");
+  if (!coIdOk(id) || !/^\d+$/.test(mid)) return res.status(400).json({ error: "Unknown staff member." });
+  try {
+    const k = await keyFor(id);
+    const r = await bm(`/managers/${mid}`, { method: "DELETE" }, k);
+    if (!r.ok) throw new Error(bmError(r, "Removing the staff member"));
+    console.log("boomerang manager removed", JSON.stringify({ company: id, manager: mid }));
+    res.json({ ok: true });
+  } catch (e) { res.status(e.code && e.code < 500 ? e.code : 502).json({ error: String(e.message || e).slice(0, 400) }); }
 });
 
 module.exports = router;
