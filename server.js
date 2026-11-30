@@ -76,7 +76,9 @@ const PUBLIC_ROUTES = [
   ["POST", /^\/api\/rewards\/card-brief$/],   // the client card setup form (card-brief-routes.js): origin list + honeypot + limits
   ["POST", /^\/api\/rewards\/referrer$/],   // the website's Refer a business page: same origin list + honeypot + limits   // the website's Area Partner form: same origin list + honeypot + limits
   ["GET", /^\/api\/rewards\/dash\/[^/]{1,80}\/[0-9a-f]{32}$/],   // the client's live dashboard: opened by its HMAC key (client-dash-routes.js)
-  ["POST", /^\/api\/rewards\/dash\/[^/]{1,80}\/[0-9a-f]{32}\/request$/],   // the client asks for a campaign from their dashboard (same key)
+  ["POST", /^\/api\/rewards\/dash\/[^/]{1,80}\/[0-9a-f]{32}\/request$/],
+  ["GET", /^\/api\/rewards\/dash\/[^/]{1,80}\/[0-9a-f]{32}\/checkin$/],   // the client's monthly check-in form (Hub v373, same key)
+  ["POST", /^\/api\/rewards\/dash\/[^/]{1,80}\/[0-9a-f]{32}\/checkin$/],   // the client asks for a campaign from their dashboard (same key)
   ["POST", /^\/api\/rewards\/web-lead$/],   // the Digital Rewards website form: origin list + honeypot + limits (weblead-routes.js)
   ["GET", /^\/api\/euphoria\/archive\/health$/],
   ["POST", /^\/api\/euphoria\/archive\/sweep$/],  // x-archive-secret (daily GitHub Action)

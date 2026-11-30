@@ -140,6 +140,10 @@ async function proxy() {
   check("Website form", "client dashboard route is up and refuses a wrong key", cdBad.status === 404, `HTTP ${cdBad.status}`);
   const cdReq = await get(`${PROXY}/api/rewards/dash/health-check/${"0".repeat(32)}/request`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ goal: "Something else", note: "health check" }) });
   check("Website form", "client dashboard campaign requests refuse a wrong key", cdReq.status === 404, `HTTP ${cdReq.status}`);
+  const ckBad = await get(`${PROXY}/api/rewards/dash/health-check/${"0".repeat(32)}/checkin`);
+  check("Website form", "client monthly check-in form refuses a wrong key", ckBad.status === 404, `HTTP ${ckBad.status}`);
+  const ckPics = await get(`${PROXY}/api/rewards/client-dash/checkin-photos?leadId=health-check&month=2026-12`);
+  check("Website form", "monthly check-in photos cannot be seen without signing in", ckPics.status === 401, `HTTP ${ckPics.status}`);
   const cbList = await get(`${PROXY}/api/rewards/card-briefs`);
   check("Website form", "card setup forms cannot be read without signing in", cbList.status === 401, `HTTP ${cbList.status}`);
   const paList = await get(`${PROXY}/api/rewards/partner-apps`);

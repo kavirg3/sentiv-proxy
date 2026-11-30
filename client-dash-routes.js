@@ -14,6 +14,9 @@
 //   GET  /api/rewards/dash/:leadId/:key                PUBLIC (key + origin list + per-IP limit) → the numbers
 //   POST /api/rewards/dash/:leadId/:key/request        PUBLIC, same checks: "Ask for a campaign" {goal, note}
 //                                                      → lead.clientRequests (the Hub turns it into a task) + owner push
+//   GET  /api/rewards/dash/:leadId/:key/checkin        PUBLIC, same checks: the monthly check-in form (items to approve + last answer)
+//   POST /api/rewards/dash/:leadId/:key/checkin        PUBLIC, same checks: answers + up to 4 photos → lead.checkins + owner push (Hub v373)
+//   GET  /api/rewards/client-dash/checkin-photos       owner: signed photo links for one month
 //
 // v369 added: return on the fee, what we did this month + next month's plan, the 90-day promise,
 // busiest days/hours, scans per staff member, the sign-up funnel, birthdays this week, campaign
@@ -107,7 +110,8 @@ function withLive(out, lead) {
   // so last month's notes never show under this month's heading.
   const ym = new Date(Date.now() + 2 * 3600e3).toISOString().slice(0, 7);
   const work = { ...(out.work || {}), extra: !d.doneMonth || d.doneMonth === ym ? lines(d.done) : [], plan: !d.planMonth || d.planMonth === ym ? lines(d.plan) : [], month: ym };
-  return { ...out, work, requests: reqs, goals: GOALS };
+  const cm = ckMonth(d), had = ckOf(lead, cm);
+  return { ...out, work, requests: reqs, goals: GOALS, checkin: { month: cm, toApprove: ckItems(d, cm).length, answeredAt: had ? had.at : null } };
 }
 
 // ---- public: ask for a campaign --------------------------------------------------------------------
@@ -138,7 +142,7 @@ router.post("/dash/:leadId/:key/request", async (req, res) => {
     res.status(502).json({ error: "Couldn't send that right now. Please WhatsApp us instead." });
   }
 });
-async function tellOwner(lead, leadId, r) {
+async function tellOwner(lead, leadId, r, msg) {
   try {
     const r0 = await _fetch(`${SB_URL()}/rest/v1/profiles?select=id&role=eq.owner&limit=1`, { headers: svc() });
     const o = r0.ok ? await r0.json() : [];
@@ -149,10 +153,123 @@ async function tellOwner(lead, leadId, r) {
     if (!Array.isArray(subs) || !subs.length) return 0;
     const hub = (process.env.PUSH_APP_URL || "").replace(/\/+$/, "") || "https://sentiv-sales-hub.pages.dev";
     const send = _push || wl._sendPush;
-    return await send(subs, { title: `Campaign request: ${String(lead.company || "a client").slice(0, 60)}`, body: `${r.goal}${r.note ? ` · ${r.note.slice(0, 120)}` : ""}`,
-      tag: `clientreq-${r.id}`, url: `${hub}/?lead=${encodeURIComponent(leadId)}`, leadId, brand: "rewards", actions: [{ action: "open", title: "Open deal" }] });
+    const m = msg || { title: `Campaign request: ${String(lead.company || "a client").slice(0, 60)}`, body: `${r.goal}${r.note ? ` · ${r.note.slice(0, 120)}` : ""}`, tag: `clientreq-${r.id}` };
+    return await send(subs, { title: m.title, body: m.body,
+      tag: m.tag, url: `${hub}/?lead=${encodeURIComponent(leadId)}`, leadId, brand: "rewards", actions: [{ action: "open", title: "Open deal" }] });
   } catch (e) { console.warn("client dash push error", e.message); return 0; }
 }
+
+// ---- public: the monthly check-in (Hub v373) -------------------------------------------------------
+// digitalrewards.co.za/my-month#d=&k= (same key as the dashboard). Once a month the client approves what
+// we plan (lead.clientDash.checkin = {month, items:[{id, kind, text}]}, set in the Hub) and tells us what
+// changed: specials, hours, staff, prices, feedback, photos. Answers land on lead.checkins (one per month,
+// last 12) — the Hub turns each new one into a task — plus an owner push. Photos go to private storage.
+const CK_DIR = "backups/checkins";
+const CK_KINDS = ["Message to members", "Special offer", "Reward change", "Google post", "Review reply", "Other"];
+const CK_FIELDS = { specials: 1000, hours: 600, staffIn: 600, staffOut: 400, prices: 600, feedback: 1000, other: 1000 };
+const ymOf = (ms) => new Date(ms + SAST).toISOString().slice(0, 7);
+const nextYm = (ym) => { const [y, m] = ym.split("-").map(Number); return new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 7); };
+// From the 15th the check-in is about next month; before that, this month.
+const ckMonth = (d, now = Date.now()) => {
+  const set = d && d.checkin && /^\d{4}-\d{2}$/.test(d.checkin.month || "") ? d.checkin.month : "";
+  const auto = Number(new Date(now + SAST).toISOString().slice(8, 10)) >= 15 ? nextYm(ymOf(now)) : ymOf(now);
+  return set && set >= ymOf(now) ? set : auto;
+};
+const ckItems = (d, month) => {
+  const c = d && d.checkin;
+  if (!c || c.month !== month || !Array.isArray(c.items)) return [];
+  return c.items.filter((x) => x && x.id && String(x.text || "").trim()).slice(0, 15)
+    .map((x) => ({ id: String(x.id).slice(0, 20), kind: CK_KINDS.includes(x.kind) ? x.kind : "Other", text: String(x.text).slice(0, 1200) }));
+};
+const ckOf = (lead, month) => (Array.isArray(lead.checkins) ? lead.checkins : []).find((c) => c && c.month === month) || null;
+router.get("/dash/:leadId/:key/checkin", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  if (limited(req)) return res.status(429).json({ error: "Too many tries. Try again in a few minutes." });
+  try {
+    const o = await opened(req, res);
+    if (!o) return;
+    const month = ckMonth(o.d);
+    const had = ckOf(o.lead, month);
+    res.json({ business: String(o.lead.company || "Your business").slice(0, 80), contact: String(o.lead.contact || "").trim().split(/\s+/)[0] || "",
+      month, items: ckItems(o.d, month), kinds: CK_KINDS,
+      answer: had ? { at: had.at, name: had.name || "", approvals: had.approvals || [], report: had.report || null, photos: (had.photos || []).length,
+        ...Object.fromEntries(Object.keys(CK_FIELDS).map((k) => [k, had[k] || ""])) } : null });
+  } catch (e) {
+    console.log("checkin load failed", JSON.stringify({ lead: req.params.leadId, error: String(e.message || e).slice(0, 200) }));
+    res.status(502).json({ error: "Couldn't open the form right now. Try again in a minute." });
+  }
+});
+router.post("/dash/:leadId/:key/checkin", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  if (limited(req, 20)) return res.status(429).json({ error: "Too many tries. Try again in a few minutes." });
+  try {
+    const o = await opened(req, res);
+    if (!o) return;
+    const b = req.body || {};
+    if (b.website) return res.json({ ok: true });   // honeypot
+    const month = ckMonth(o.d);
+    if (b.month && b.month !== month) return res.status(409).json({ error: "This form has moved on to a new month. Reload the page and try again." });
+    const items = ckItems(o.d, month);
+    const ids = new Set(items.map((x) => x.id));
+    const approvals = (Array.isArray(b.approvals) ? b.approvals : []).filter((a) => a && ids.has(String(a.id)) && (a.ok === true || a.ok === false))
+      .map((a) => { const it = items.find((x) => x.id === String(a.id)); return { id: it.id, kind: it.kind, text: it.text, ok: a.ok, note: cleanTxt(a.note, 500) }; });
+    const missing = items.filter((x) => !approvals.some((a) => a.id === x.id));
+    if (missing.length) return res.status(400).json({ error: `Please say yes or no to: ${missing[0].text.slice(0, 60)}` });
+    const bad = approvals.find((a) => !a.ok && a.note.length < 2);
+    if (bad) return res.status(400).json({ error: "Tell us what to change where you said no." });
+    const report = b.report && (b.report.ok === true || b.report.ok === false) ? { ok: b.report.ok, note: cleanTxt(b.report.note, 500) } : null;
+    const now = Date.now();
+    const prev = ckOf(o.lead, month);
+    const list = Array.isArray(o.lead.checkins) ? o.lead.checkins : [];
+    if (prev && (prev.edits || 0) >= 10) return res.status(429).json({ error: "You've updated this month's form a lot. Please WhatsApp us the rest." });
+    const id = prev ? prev.id : crypto.randomBytes(6).toString("hex");
+    // Photos: up to 4 new JPGs (the page shrinks them first); kept ones stay. 8 per month at most.
+    const photos = Array.isArray(prev && prev.photos) ? prev.photos.slice() : [];
+    const pics = (Array.isArray(b.photos) ? b.photos : []).slice(0, 4);
+    for (const p of pics) {
+      const m = /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/.exec(String(p || ""));
+      if (!m) return res.status(400).json({ error: "Photos must be pictures (JPG)." });
+      const buf = Buffer.from(m[1], "base64");
+      if (buf.length > 600 * 1024 || buf[0] !== 0xff || buf[1] !== 0xd8) return res.status(400).json({ error: "One photo is too big or isn't a picture." });
+      if (photos.length >= 8) break;
+      const path = `${encodeURIComponent(o.leadId)}/${month}-${id}-${crypto.randomBytes(4).toString("hex")}.jpg`;
+      const w = await _fetch(`${SB_URL()}/storage/v1/object/${CK_DIR}/${path}`, { method: "POST", headers: { apikey: process.env.SUPABASE_SERVICE_KEY || "", Authorization: `Bearer ${process.env.SUPABASE_SERVICE_KEY || ""}`, "Content-Type": "image/jpeg", "x-upsert": "true" }, body: buf });
+      if (!w.ok) throw new Error(`saving a photo: ${w.status}`);
+      photos.push(path);
+    }
+    const ck = { id, month, at: now, ...(prev ? { firstAt: prev.firstAt || prev.at, edits: (prev.edits || 0) + 1 } : { firstAt: now }), name: cleanTxt(b.name, 80), approvals, report, photos,
+      ...Object.fromEntries(Object.entries(CK_FIELDS).map(([k, n]) => [k, cleanTxt(b[k], n)])), status: "new" };
+    // An edit while the task is still open keeps that task; an edit after it was handled makes a new one.
+    if (prev && prev.tasked && prev.status !== "done") ck.tasked = prev.tasked;
+    const data = { ...o.lead, checkins: [...list.filter((c) => c && c.month !== month), ck].sort((a, c) => String(a.month).localeCompare(String(c.month))).slice(-12), updatedAt: now };
+    const w = await _fetch(`${SB_URL()}/rest/v1/leads?id=eq.${encodeURIComponent(o.leadId)}`, { method: "PATCH", headers: svc({ Prefer: "return=minimal" }), body: JSON.stringify({ data, updated_at: new Date(now).toISOString() }) });
+    if (!w.ok) throw new Error(`saving the check-in: ${w.status}`);
+    const no = approvals.filter((a) => !a.ok).length;
+    tellOwner(o.lead, o.leadId, null, { title: `Monthly check-in${prev ? " updated" : ""}: ${String(o.lead.company || "a client").slice(0, 60)}`,
+      body: items.length ? `${approvals.length - no} approved${no ? `, ${no} to change` : ""}` : "New answers for this month", tag: `checkin-${id}` })
+      .then((n) => console.log("client checkin", JSON.stringify({ lead: o.leadId, month, photos: photos.length, pushed: n })));
+    res.json({ ok: true, at: now, photos: photos.length });
+  } catch (e) {
+    console.log("client checkin failed", JSON.stringify({ lead: req.params.leadId, error: String(e.message || e).slice(0, 200) }));
+    res.status(502).json({ error: "Couldn't send that right now. Please WhatsApp us instead." });
+  }
+});
+// Owner: signed links to a month's check-in photos (1 day).
+router.get("/client-dash/checkin-photos", async (req, res) => {
+  const leadId = String(req.query.leadId || ""), month = String(req.query.month || "");
+  if (!(await isOwner(req.sentivUser))) return res.status(403).json({ error: "Only the owner can see check-in photos." });
+  const row = leadId && (await loadLead(leadId));
+  if (!row || row.agent_id !== req.sentivUser) return res.status(404).json({ error: "That deal isn't yours or isn't on the server yet." });
+  const ck = ckOf(row.data || {}, month);
+  const urls = [];
+  for (const p of (ck && ck.photos) || []) {
+    const r = await _fetch(`${SB_URL()}/storage/v1/object/sign/${CK_DIR}/${p}`, { method: "POST", headers: svc(), body: JSON.stringify({ expiresIn: 86400 }) });
+    const j = r.ok ? await r.json().catch(() => ({})) : {};
+    const s = j && (j.signedURL || j.signedUrl);
+    if (s) urls.push(`${SB_URL()}/storage/v1${s.startsWith("/") ? "" : "/"}${s}`);
+  }
+  res.json({ urls });
+});
 
 // ---- building the numbers ------------------------------------------------------------------------
 const SAST = 2 * 3600e3;
