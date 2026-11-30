@@ -189,7 +189,9 @@ app.post("/api/anthropic", async (req, res) => {
   const body = req.body || {};
   if (need(res, { messages: body.messages })) return;
   body.model = body.model || "claude-sonnet-4-6";
-  body.max_tokens = Math.min(Number(body.max_tokens) || 1000, 2000);
+  // 30 Nov 2026 (Hub v372): 2000 → 4000. Web-search answers spend most of 2000 on the search
+  // turns themselves, so Pitch Finder's JSON was cut off on every run since 9 Nov.
+  body.max_tokens = Math.min(Number(body.max_tokens) || 1000, 4000);
   await upstream(res, "https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01" },
