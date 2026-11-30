@@ -17,7 +17,7 @@ app.use(express.json({ limit: "2mb", verify: (req, _res, buf) => { req.rawBody =
 app.use("/api/rewards/web-lead", cors({ origin: (req, cb) => cb(null, require("./weblead-routes").origins()), methods: ["POST"] }));
 app.use("/api/rewards/partner-apply", cors({ origin: (req, cb) => cb(null, require("./weblead-routes").origins()), methods: ["POST"] }));
 app.use("/api/rewards/card-brief", cors({ origin: (req, cb) => cb(null, require("./weblead-routes").origins()), methods: ["POST"] }));
-app.use("/api/rewards/dash", cors({ origin: (req, cb) => cb(null, require("./weblead-routes").origins()), methods: ["GET"] }));   // the client dashboard page (client-dash-routes.js)
+app.use("/api/rewards/dash", cors({ origin: (req, cb) => cb(null, require("./weblead-routes").origins()), methods: ["GET", "POST"] }));   // the client dashboard page (client-dash-routes.js)
 app.use("/api/rewards/referrer", cors({ origin: (req, cb) => cb(null, require("./weblead-routes").origins()), methods: ["POST"] }));
 app.use(cors({ origin: (process.env.ALLOWED_ORIGINS || "*").split(",") }));
 
@@ -76,6 +76,7 @@ const PUBLIC_ROUTES = [
   ["POST", /^\/api\/rewards\/card-brief$/],   // the client card setup form (card-brief-routes.js): origin list + honeypot + limits
   ["POST", /^\/api\/rewards\/referrer$/],   // the website's Refer a business page: same origin list + honeypot + limits   // the website's Area Partner form: same origin list + honeypot + limits
   ["GET", /^\/api\/rewards\/dash\/[^/]{1,80}\/[0-9a-f]{32}$/],   // the client's live dashboard: opened by its HMAC key (client-dash-routes.js)
+  ["POST", /^\/api\/rewards\/dash\/[^/]{1,80}\/[0-9a-f]{32}\/request$/],   // the client asks for a campaign from their dashboard (same key)
   ["POST", /^\/api\/rewards\/web-lead$/],   // the Digital Rewards website form: origin list + honeypot + limits (weblead-routes.js)
   ["GET", /^\/api\/euphoria\/archive\/health$/],
   ["POST", /^\/api\/euphoria\/archive\/sweep$/],  // x-archive-secret (daily GitHub Action)
