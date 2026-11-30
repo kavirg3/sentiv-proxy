@@ -108,6 +108,15 @@ const srv = app.listen(0, async () => {
   check("rebuild: same card updated, not a second one", b2.status === 200 && b2.body.updated === true && templates[900].length === 1 && templates[900][0].mechanics.stampsForReward === 10);
   check("rebuild: field list left alone", !calls.some((x) => x.m === "PATCH" && x.body && /customFields/.test(x.body)));
   check("rebuild: JPEG logo skipped with a note", /needs a PNG/.test(b2.body.cardStrategy.summary));
+  // v375 — cover photo → card top picture
+  const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7, 7]).toString("base64");
+  const b3 = await post("/build", OWNER, { leadId: "L1", companyId: 900, template: { ...AI_TEMPLATE, appearance: { ...AI_TEMPLATE.appearance, backgroundImageBase64: "EVIL" } }, summary: "cover", logoUrl: "https://logo.test/l.png", coverPng: `data:image/png;base64,${PNG}`, requestedAt: 111 });
+  check("cover: PNG cover sent as the card's background picture", b3.status === 200 && templates[900][0].appearance.backgroundImageBase64 === PNG, JSON.stringify(templates[900][0].appearance).slice(0, 200));
+  const b4 = await post("/build", OWNER, { leadId: "L1", companyId: 900, template: AI_TEMPLATE, summary: "jpeg cover", logoUrl: "https://logo.test/l.png", coverPng: Buffer.from([0xff, 0xd8, 0xff, 1]).toString("base64"), requestedAt: 111 });
+  check("cover: non-PNG cover skipped with a note", b4.status === 200 && /Cover photo skipped/.test(b4.body.cardStrategy.summary));
+  const { coverBase64 } = require("./boomerang-routes");
+  check("cover: AI can't smuggle a background picture", (() => { const t2 = require("./boomerang-routes").cleanTemplate({ appearance: { backgroundImageBase64: "EVIL" } }, { company: "X" }); return t2.appearance.backgroundImageBase64 === undefined; })());
+  check("cover: none sent = nothing changed", JSON.stringify(coverBase64(undefined)) === "{}" && /didn't come through/.test(coverBase64("not base64!!").note));
 
   db.leads.L1.data.cardStrategy.requestedAt = 222;
   await post("/build", OWNER, { leadId: "L1", companyId: 900, template: AI_TEMPLATE, summary: "old", requestedAt: 111 });

@@ -16,7 +16,7 @@
 // Endpoints (owner only, signed in — the global gate in server.js)
 //   GET  /api/boomerang/health              public, leaks nothing
 //   GET  /api/boomerang/companies           [{id, name}] — the agency's sub-accounts
-//   POST /api/boomerang/build               {leadId, companyId, template, summary, logoUrl, requestedAt, templateId?}
+//   POST /api/boomerang/build               {leadId, companyId, template, summary, logoUrl, coverPng?, requestedAt, templateId?}
 //   POST /api/boomerang/activate            {leadId}
 //   GET  /api/boomerang/tariffs             the agency's plans, for a new sub-account
 //   POST /api/boomerang/subaccounts         {name, userName, userSurname, email, phone, tariffId, tariffPeriod}
@@ -155,6 +155,18 @@ async function logoBase64(url) {
   } catch (e) { return { note: "Logo skipped: couldn't download it." }; }
 }
 
+// v375 — the Hub turns the client's cover photo into a 1125x432 PNG and sends it here as base64.
+function coverBase64(v) {
+  if (!v) return {};
+  const b64 = String(v).replace(/^data:image\/png;base64,/i, "").trim();
+  if (!/^[A-Za-z0-9+/=]+$/.test(b64)) return { note: "Cover photo skipped: it didn't come through." };
+  const buf = Buffer.from(b64, "base64");
+  const isPng = buf.length > 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  if (!isPng) return { note: "Cover photo skipped: it must be a PNG." };
+  if (buf.length > 3 * 1024 * 1024) return { note: "Cover photo skipped: bigger than 3 MB." };
+  return { b64 };
+}
+
 // ---- write the result onto the deal (best effort; the Hub saves it too) -----------
 async function writeBack(leadId, patch, requestedAt) {
   try {
@@ -212,6 +224,9 @@ router.post("/build", async (req, res) => {
     const logo = await logoBase64(String(b.logoUrl || "").trim());
     if (logo.b64) tpl.appearance.logoImageBase64 = logo.b64;
     if (logo.note) notes.push(logo.note);
+    const cover = coverBase64(b.coverPng);   // v375 — the client's cover photo becomes the card's top picture
+    if (cover.b64) tpl.appearance.backgroundImageBase64 = cover.b64;
+    if (cover.note) notes.push(cover.note);
 
     // Same deal, same sub-account → update its card. Otherwise reuse a card of the same name
     // in that sub-account before ever creating a second one.
@@ -603,5 +618,6 @@ router.post("/automations", async (req, res) => {
 
 module.exports = router;
 module.exports.cleanTemplate = cleanTemplate;
+module.exports.coverBase64 = coverBase64;
 // Shared with client-dash-routes.js (the client's live dashboard, Hub v368).
 module.exports.internals = { bm, keyFor, loadLead, isOwner, autoState, autoRow, autoStats, AUTO_IDS };
