@@ -16,7 +16,7 @@ const tpl = { id: 777, name: "Café Rewards", type: "stamp", status: "active",
   appearance: { backgroundColor: "#3B2A20" }, usefulLinks: [{ id: 1, type: "phone", label: "Call us", value: "+27821112222" }], welcomeBonuses: { trigger: "cardIssue", initial: { stamps: 1, points: 0 } } };
 const cards = [
   { id: "c1", type: "stamp", createdAt: new Date().toISOString(), customer: { firstName: "Zoe", surname: "Naidoo", phone: "27821112222", email: "zoe@x.co" }, balance: { numberStampsTotal: 4, stampsBeforeReward: 6, numberRewardsUnused: 0 } },
-  { id: "c2", type: "stamp", createdAt: "2026-01-01T00:00:00Z", lastStampEarnedAt: "2026-01-02T00:00:00Z", customer: { firstName: "Sipho", surname: "Dube", phone: "+27 83 555 1234" }, balance: { numberStampsTotal: 9, stampsBeforeReward: 1, numberRewardsUnused: 1 } },
+  { id: "430556-818-972", type: "stamp", createdAt: "2026-01-01T00:00:00Z", lastStampEarnedAt: "2026-01-02T00:00:00Z", customer: { firstName: "Sipho", surname: "Dube", phone: "+27 83 555 1234" }, balance: { numberStampsTotal: 9, stampsBeforeReward: 1, numberRewardsUnused: 1 } },
   { id: "c3", type: "stamp", createdAt: "2026-01-01T00:00:00Z", customer: { firstName: "Sipho", surname: "Mokoena", phone: "27840000000" }, balance: { numberStampsTotal: 2, stampsBeforeReward: 8, numberRewardsUnused: 0 } },
 ];
 const calls = []; let patches = []; let pushes = []; let managers = [];
@@ -35,7 +35,7 @@ router._setFetch(async (url, opts = {}) => {
   if ((mm = p.match(/^\/templates\/777\/autopushes\/(\w+)$/)) && m === "PATCH") { const b = builtIn.find((x) => x.type === mm[1]); Object.assign(b, JSON.parse(opts.body)); return J(200, { data: b }); }
   if (p.startsWith("/workflows?")) return J(200, { data: [] });
   if (p.startsWith("/cards?")) return J(200, { data: cards });
-  if ((mm = p.match(/^\/cards\/(\w+)\/(add|subtract)-stamp$/)) && m === "POST") {
+  if ((mm = p.match(/^\/cards\/([\w-]+)\/(add|subtract)-stamp$/)) && m === "POST") {
     const c = cards.find((x) => x.id === mm[1]); const n = JSON.parse(opts.body).stamps;
     c.balance.numberStampsTotal += mm[2] === "add" ? n : -n; return J(200, { data: c });
   }
@@ -93,6 +93,19 @@ router._setFetch(async (url, opts = {}) => {
   check("two Siphos → asks which", x.status === 409 && /2 members match/.test(x.j.error), JSON.stringify(x.j));
   x = await run("push_one", { who: "Nobody", message: "Hello" });
   check("unknown member → 404", x.status === 404);
+  // v380 — card numbers (Boomerang serials), alone or with a first name
+  x = await run("push_one", { who: "430556-818-972", message: "Test push" });
+  check("v380 push_one finds by card number", x.status === 200 && pushes.slice(-1)[0].cardId === "430556-818-972", JSON.stringify(x.j));
+  x = await run("push_one", { who: "430556818972", message: "Test push" });
+  check("v380 card number without dashes", x.status === 200 && pushes.slice(-1)[0].cardId === "430556-818-972");
+  x = await run("push_one", { who: "Sipho 430556-818-972", message: "Test push" });
+  check("v380 first name + card number beats two Siphos", x.status === 200 && pushes.slice(-1)[0].cardId === "430556-818-972", JSON.stringify(x.j));
+  x = await run("push_one", { who: "Sipho, 084 000 0000", message: "Test push" });
+  check("v380 first name + phone picks the right Sipho", x.status === 200 && pushes.slice(-1)[0].cardId === "c3", JSON.stringify(x.j));
+  x = await run("push_one", { who: "Zoe card 999999-111-222", message: "Test push" });
+  check("v380 wrong card number falls back to the name", x.status === 200 && pushes.slice(-1)[0].cardId === "c1", JSON.stringify(x.j));
+  x = await run("find", { who: "430556-818-972" });
+  check("v380 find shows the card number", x.status === 200 && x.j.member.card === "430556-818-972" && x.j.member.name === "Sipho Dube");
 
   // Stamps
   x = await run("stamps", { who: "+27835551234", n: 2, note: "Missed scan" });

@@ -637,7 +637,7 @@ router.post("/automations", async (req, res) => {
 //   GET  /api/boomerang/assist/context?leadId=…    the card's facts, members, automations, staff, 30-day numbers
 //   POST /api/boomerang/assist/run {leadId, action, args}
 //     push_all     {message, at?}             push to every member of the card (at = ISO time to schedule)
-//     push_one     {who, message}             push to one member (who = phone or name)
+//     push_one     {who, message}             push to one member (who = card number, phone or name)
 //     stamps       {who, n, note?}            n = 1..20 to add, -1..-20 to take off
 //     find         {who}                      read only: that member's card
 //     card_update  {description?, howToUse?, stampsForReward?, rewardName?, rewardText?, colours?, links?, welcomeStamps?, birthdayStamps?}
@@ -649,7 +649,7 @@ const digits = (v) => String(v == null ? "" : v).replace(/\D/g, "");
 const za9 = (v) => { const d = digits(v); return d.length >= 9 ? d.slice(-9) : ""; };   // last 9 digits: 082… / 27 82… / +27 82… all match
 const memberOut = (c) => {
   const cu = c.customer || {}, b = c.balance || {};
-  return { id: c.id, name: [cu.firstName, cu.surname].filter(Boolean).join(" ").trim() || "(no name)", phone: cu.phone || "", email: cu.email || "",
+  return { id: c.id, card: c.id, name: [cu.firstName, cu.surname].filter(Boolean).join(" ").trim() || "(no name)", phone: cu.phone || "", email: cu.email || "",
     stamps: b.numberStampsTotal != null ? Number(b.numberStampsTotal) : null, toReward: b.stampsBeforeReward != null ? Number(b.stampsBeforeReward) : null,
     rewardsWaiting: Number(b.numberRewardsUnused) || 0, points: b.bonusBalance != null ? Number(b.bonusBalance) : null, joined: c.createdAt || null };
 };
@@ -664,21 +664,30 @@ async function allCards(ctx, max = 3) {
   }
   return out;
 }
-// One member by phone (any SA format) or name. Two or more names match → ask which one.
+// One member by card number (Boomerang serial, e.g. 430556-818-972), phone (any SA format) or name —
+// or a mix, e.g. "Kavir 430556-818-972". Card number wins, then phone, then name. Two or more names
+// match → ask which one. (Hub v380: a card number used to be read as a phone number and found nobody.)
 async function findMember(ctx, who) {
   const w = String(who || "").trim();
-  if (!w) throw httpErr("Say whose card: their phone number or name.", 400);
+  if (!w) throw httpErr("Say whose card: their card number, phone number or name.", 400);
   const cards = await allCards(ctx);
-  const ph = za9(w);
-  let hits = ph ? cards.filter((c) => za9(c.customer && c.customer.phone) === ph) : [];
-  if (!ph) {
-    const q = w.toLowerCase().replace(/\s+/g, " ");
+  const runs = (w.match(/\d[\d\s-]*\d/g) || []).map(digits).filter((d) => d.length >= 6);
+  const all = digits(w);
+  const serials = [...new Set([...runs, ...(all.length >= 6 ? [all] : [])])];
+  let hits = serials.length ? cards.filter((c) => serials.includes(digits(c.id))) : [];
+  if (!hits.length) {
+    const phs = [...new Set(serials.map(za9).filter(Boolean))];
+    if (phs.length) hits = cards.filter((c) => phs.includes(za9(c.customer && c.customer.phone)));
+  }
+  const q = w.replace(/[\d+()-]+/g, " ").replace(/[,;:#.]/g, " ").toLowerCase()
+    .replace(/\b(card|cards|number|num|no|nr|phone|cell|tel|serial|on|with|the)\b/g, " ").replace(/\s+/g, " ").trim();
+  if (!hits.length && q.length >= 2) {
     const nameOf = (c) => [c.customer && c.customer.firstName, c.customer && c.customer.surname].filter(Boolean).join(" ").toLowerCase();
     hits = cards.filter((c) => nameOf(c) === q);
     if (!hits.length) hits = cards.filter((c) => nameOf(c).includes(q) || String((c.customer && c.customer.email) || "").toLowerCase() === q);
   }
   if (!hits.length) throw httpErr(`No member found for "${w.slice(0, 60)}" on this card.`, 404);
-  if (hits.length > 1) throw httpErr(`${hits.length} members match "${w.slice(0, 60)}": ${hits.slice(0, 5).map((c) => memberOut(c).name).join(", ")}. Use their phone number.`, 409);
+  if (hits.length > 1) throw httpErr(`${hits.length} members match "${w.slice(0, 60)}": ${hits.slice(0, 5).map((c) => memberOut(c).name).join(", ")}. Use their card number or phone number.`, 409);
   return hits[0];
 }
 const cleanHex = (v) => (typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v.trim()) ? v.trim().toUpperCase() : null);
