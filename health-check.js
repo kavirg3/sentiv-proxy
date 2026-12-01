@@ -134,6 +134,8 @@ async function proxy() {
   check("Website form", "client staff (Boomerang managers) cannot be read without signing in", mgList.status === 401, `HTTP ${mgList.status}`);
   const auList = await get(`${PROXY}/api/boomerang/automations?leadId=health-check`);
   check("Website form", "loyalty card automations cannot be read without signing in", auList.status === 401, `HTTP ${auList.status}`);
+  const asCtx = await get(`${PROXY}/api/boomerang/assist/context?leadId=health-check`);
+  check("Website form", "loyalty card Ask AI cannot be read without signing in", asCtx.status === 401, `HTTP ${asCtx.status}`);
   const cdLink = await get(`${PROXY}/api/rewards/client-dash/link?leadId=health-check`);
   check("Website form", "client dashboard links cannot be made without signing in", cdLink.status === 401, `HTTP ${cdLink.status}`);
   const cdBad = await get(`${PROXY}/api/rewards/dash/health-check/${"0".repeat(32)}`);

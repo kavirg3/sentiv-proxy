@@ -26,6 +26,7 @@
 //   GET  /api/boomerang/companies/:id/sso   one-hour sign-in link to that sub-account's dashboard
 //   GET/POST /api/boomerang/companies/:id/managers, DELETE …/managers/:mid   staff who scan (v362)
 //   GET/POST /api/boomerang/automations     the card's automatic pushes + 30-day results (v366; +unclaimed/restart/referral v367)
+//   GET /api/boomerang/assist/context, POST /api/boomerang/assist/run   the Ask AI bar (v377) — see the bottom of this file
 // ============================================================================
 const express = require("express");
 const crypto = require("crypto");
@@ -348,26 +349,32 @@ router.get("/companies/:id/managers", async (req, res) => {
     res.json({ managers: ((m.body && m.body.data) || []).map(mgrOut), locations: l.ok ? ((l.body && l.body.data) || []).map((x) => ({ id: x.id, name: x.name || x.address || `Branch ${x.id}` })) : [] });
   } catch (e) { res.status(e.code && e.code < 500 ? e.code : 502).json({ error: String(e.message || e).slice(0, 400) }); }
 });
-router.post("/companies/:id/managers", async (req, res) => {
-  if (!(await guard(req, res))) return;
-  const id = String(req.params.id || "");
-  if (!coIdOk(id)) return res.status(400).json({ error: "Pick a sub-account first." });
-  const b = req.body || {};
+// v377 — shared with the Ask AI bar (assist/run "staff_add"). Throws with .code on bad input.
+function managerInput(b) {
   const fullName = String(b.fullName || "").replace(/[<>\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
   const email = String(b.email || "").trim().toLowerCase().slice(0, 120);
   const digits = String(b.phone || "").replace(/\D/g, "");
   const phone = digits ? (digits.startsWith("27") ? digits : digits.startsWith("0") && digits.length === 10 ? `27${digits.slice(1)}` : digits) : "";
   const locationId = Number(b.locationId) > 0 ? Number(b.locationId) : 0;
-  if (fullName.length < 2) return res.status(400).json({ error: "Enter the person's name." });
-  if (!/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(email)) return res.status(400).json({ error: "Enter their email. Boomerang sends their login link there." });
-  if (phone && !/^27\d{9}$/.test(phone)) return res.status(400).json({ error: "That phone number doesn't look South African. Leave it empty or use 082 123 4567." });
+  if (fullName.length < 2) throw Object.assign(new Error("Enter the person's name."), { code: 400 });
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(email)) throw Object.assign(new Error("Enter their email. Boomerang sends their login link there."), { code: 400 });
+  if (phone && !/^27\d{9}$/.test(phone)) throw Object.assign(new Error("That phone number doesn't look South African. Leave it empty or use 082 123 4567."), { code: 400 });
+  return { fullName, email, isActive: true, sendRegistrationEmail: true, countryCode: "ZA", timezone: "Africa/Johannesburg", dateFormat: "DD/MM/YYYY", language: "en", ...(phone ? { phone } : {}), ...(locationId ? { locationId } : {}) };
+}
+async function addManager(k, body, coLabel) {
+  const r = await bm("/managers", { method: "POST", body: JSON.stringify(body) }, k);
+  if (!r.ok || !r.body || !r.body.data) throw new Error(mgrError(r, "Adding the staff member"));
+  console.log("boomerang manager added", JSON.stringify({ company: coLabel, manager: r.body.data.id }));
+  return mgrOut(r.body.data);
+}
+router.post("/companies/:id/managers", async (req, res) => {
+  if (!(await guard(req, res))) return;
+  const id = String(req.params.id || "");
+  if (!coIdOk(id)) return res.status(400).json({ error: "Pick a sub-account first." });
   try {
+    const body = managerInput(req.body || {});
     const k = await keyFor(id);
-    const body = { fullName, email, isActive: true, sendRegistrationEmail: true, countryCode: "ZA", timezone: "Africa/Johannesburg", dateFormat: "DD/MM/YYYY", language: "en", ...(phone ? { phone } : {}), ...(locationId ? { locationId } : {}) };
-    const r = await bm("/managers", { method: "POST", body: JSON.stringify(body) }, k);
-    if (!r.ok || !r.body || !r.body.data) throw new Error(mgrError(r, "Adding the staff member"));
-    console.log("boomerang manager added", JSON.stringify({ company: id, manager: r.body.data.id }));
-    res.json({ ok: true, manager: mgrOut(r.body.data) });
+    res.json({ ok: true, manager: await addManager(k, body, id) });
   } catch (e) { res.status(e.code && e.code < 500 ? e.code : 502).json({ error: String(e.message || e).slice(0, 400) }); }
 });
 router.delete("/companies/:id/managers/:mid", async (req, res) => {
@@ -537,23 +544,22 @@ router.get("/automations", async (req, res) => {
     res.json({ items: AUTO_IDS.map((id) => autoRow(st, id, stats && stats.sentBy)), stats: stats && { sent: stats.sent, cameBack: stats.cameBack, rewards: stats.rewards, days: stats.days }, stampsForReward: st.spr });
   } catch (e) { res.status(502).json({ error: String(e.message || e).slice(0, 400) }); }
 });
-router.post("/automations", async (req, res) => {
-  const b = req.body || {};
+// v377 — the switch logic is shared with the Ask AI bar (assist/run "automation").
+const httpErr = (msg, code) => Object.assign(new Error(msg), { code });
+async function setAutomation(ctx, b) {
   const id = String(b.id || "");
-  if (!AUTO[id]) return res.status(400).json({ error: "Unknown automation." });
-  const ctx = await autoCtx(req, res, b.leadId);
-  if (!ctx) return;
+  if (!AUTO[id]) throw httpErr("Unknown automation.", 400);
   const d = AUTO[id];
-  try {
+  {
     const st = await autoState(ctx);
     const prev = autoRow(st, id, null);
     const on = typeof b.on === "boolean" ? b.on : prev.on;
     const message = b.message !== undefined ? cleanMsg(b.message) : prev.message;
     let n = b.n !== undefined ? Math.round(Number(b.n)) : prev.n;
-    if (on && !d.rfm && !message) return res.status(400).json({ error: "Write the message first." });
+    if (on && !d.rfm && !message) throw httpErr("Write the message first.", 400);
     if (d.n != null) {
       const max = id === "comeback" ? 365 : id === "review" ? 72 : id === "unclaimed" ? 60 : id === "referral" ? 10 : Math.max(1, st.spr - 1);
-      if (!(n >= 1 && n <= max)) return res.status(400).json({ error: id === "comeback" ? "Pick between 1 and 365 days." : id === "review" ? "Pick between 1 and 72 hours." : id === "unclaimed" ? "Pick between 1 and 60 days." : id === "referral" ? "Pick between 1 and 10." : `Pick between 1 and ${max} stamps.` });
+      if (!(n >= 1 && n <= max)) throw httpErr(id === "comeback" ? "Pick between 1 and 365 days." : id === "review" ? "Pick between 1 and 72 hours." : id === "unclaimed" ? "Pick between 1 and 60 days." : id === "referral" ? "Pick between 1 and 10." : `Pick between 1 and ${max} stamps.`, 400);
     }
     const planMsg = (r, what) => {
       const raw = String((r.body && (r.body.message || r.body.error || (r.body.errors && JSON.stringify(r.body.errors)))) || "");
@@ -596,7 +602,7 @@ router.post("/automations", async (req, res) => {
       const r = await bm(`/templates/${ctx.tid}/autopushes/${d.builtIn}`, { method: "PATCH", body: JSON.stringify(body) }, ctx.k);
       if (!r.ok) throw new Error(bmError(r, "Saving the automatic message"));
     } else {
-      if (id === "almost" && !st.spr) return res.status(400).json({ error: "This card has no stamp count, so 'almost there' can't work on it." });
+      if (id === "almost" && !st.spr) throw httpErr("This card has no stamp count, so 'almost there' can't work on it.", 400);
       const value = id === "almost" ? st.spr - n : id === "reward" ? 1 : 0;
       const c = findCustom(st, id);
       const body = { message: message || d.msg, enabled: on, timeUnit: 1, delay: 1, value };
@@ -612,7 +618,220 @@ router.post("/automations", async (req, res) => {
     console.log("boomerang automation", JSON.stringify({ lead: ctx.row.id, template: ctx.cs.templateId, id, on }));
     const after = await autoState(ctx);
     const hit = statsCache.get(ctx.tid);
-    res.json({ ok: true, item: autoRow(after, id, hit && hit.stats.sentBy) });
+    return autoRow(after, id, hit && hit.stats.sentBy);
+  }
+}
+router.post("/automations", async (req, res) => {
+  const b = req.body || {};
+  if (!AUTO[String(b.id || "")]) return res.status(400).json({ error: "Unknown automation." });
+  const ctx = await autoCtx(req, res, b.leadId);
+  if (!ctx) return;
+  try { res.json({ ok: true, item: await setAutomation(ctx, b) }); }
+  catch (e) { res.status(e.code && e.code < 500 ? e.code : 502).json({ error: String(e.message || e).slice(0, 400) }); }
+});
+
+// ---- Ask AI bar — Hub v377, 1 Dec 2026 ---------------------------------------------------------
+// The owner types or says what he needs for this client's card. The Hub's own AI call (so the cost
+// lands in Costs) turns it into a short plan of steps; nothing runs until he taps Approve. Then each
+// step comes here ONE at a time and only these actions exist — anything else is refused:
+//   GET  /api/boomerang/assist/context?leadId=…    the card's facts, members, automations, staff, 30-day numbers
+//   POST /api/boomerang/assist/run {leadId, action, args}
+//     push_all     {message, at?}             push to every member of the card (at = ISO time to schedule)
+//     push_one     {who, message}             push to one member (who = phone or name)
+//     stamps       {who, n, note?}            n = 1..20 to add, -1..-20 to take off
+//     find         {who}                      read only: that member's card
+//     card_update  {description?, howToUse?, stampsForReward?, rewardName?, rewardText?, colours?, links?, welcomeStamps?, birthdayStamps?}
+//     automation   {id, on?, message?, n?}    the same switches as step 5
+//     staff_add    {fullName, email, phone?}  Boomerang emails them a login link
+// Same rules as everything here: owner, his own Rewards deal, built card, the sub-account's own key.
+const ASSIST_ACTIONS = ["push_all", "push_one", "stamps", "find", "card_update", "automation", "staff_add"];
+const digits = (v) => String(v == null ? "" : v).replace(/\D/g, "");
+const za9 = (v) => { const d = digits(v); return d.length >= 9 ? d.slice(-9) : ""; };   // last 9 digits: 082… / 27 82… / +27 82… all match
+const memberOut = (c) => {
+  const cu = c.customer || {}, b = c.balance || {};
+  return { id: c.id, name: [cu.firstName, cu.surname].filter(Boolean).join(" ").trim() || "(no name)", phone: cu.phone || "", email: cu.email || "",
+    stamps: b.numberStampsTotal != null ? Number(b.numberStampsTotal) : null, toReward: b.stampsBeforeReward != null ? Number(b.stampsBeforeReward) : null,
+    rewardsWaiting: Number(b.numberRewardsUnused) || 0, points: b.bonusBalance != null ? Number(b.bonusBalance) : null, joined: c.createdAt || null };
+};
+async function allCards(ctx, max = 3) {
+  const out = [];
+  for (let page = 1; page <= max; page++) {
+    const r = await bm(`/cards?templateId=${ctx.tid}&itemsPerPage=1000&page=${page}`, {}, ctx.k);
+    if (!r.ok) { if (page === 1) throw new Error(bmError(r, "Reading the card's members")); break; }
+    const rows = (r.body && r.body.data) || [];
+    out.push(...rows);
+    if (rows.length < 1000) break;
+  }
+  return out;
+}
+// One member by phone (any SA format) or name. Two or more names match → ask which one.
+async function findMember(ctx, who) {
+  const w = String(who || "").trim();
+  if (!w) throw httpErr("Say whose card: their phone number or name.", 400);
+  const cards = await allCards(ctx);
+  const ph = za9(w);
+  let hits = ph ? cards.filter((c) => za9(c.customer && c.customer.phone) === ph) : [];
+  if (!ph) {
+    const q = w.toLowerCase().replace(/\s+/g, " ");
+    const nameOf = (c) => [c.customer && c.customer.firstName, c.customer && c.customer.surname].filter(Boolean).join(" ").toLowerCase();
+    hits = cards.filter((c) => nameOf(c) === q);
+    if (!hits.length) hits = cards.filter((c) => nameOf(c).includes(q) || String((c.customer && c.customer.email) || "").toLowerCase() === q);
+  }
+  if (!hits.length) throw httpErr(`No member found for "${w.slice(0, 60)}" on this card.`, 404);
+  if (hits.length > 1) throw httpErr(`${hits.length} members match "${w.slice(0, 60)}": ${hits.slice(0, 5).map((c) => memberOut(c).name).join(", ")}. Use their phone number.`, 409);
+  return hits[0];
+}
+const cleanHex = (v) => (typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v.trim()) ? v.trim().toUpperCase() : null);
+const cleanUrl = (v) => { const u = String(v || "").trim(); return /^https:\/\/[^\s<>"]{3,300}$/i.test(u) ? u : null; };
+const cleanText = (v, n) => String(v == null ? "" : v).replace(/[<>\u0000-\u0009\u000b-\u001f]/g, " ").replace(/[ \t]+/g, " ").trim().slice(0, n);
+// The card change as a PARTIAL template patch (Boomerang keeps omitted keys). Mechanics and bonuses are
+// merged onto what the card has now, so changing the reward name never drops the stamp count.
+function cardPatch(tpl, a) {
+  const patch = { name: tpl.name, type: tpl.type }, did = [];
+  if (a.description != null) { patch.description = cleanText(a.description, 500); did.push("description"); }
+  if (a.howToUse != null) { patch.usageDescription = cleanText(a.howToUse, 500); did.push("how to use"); }
+  const mech = tpl.mechanics && typeof tpl.mechanics === "object" ? JSON.parse(JSON.stringify(tpl.mechanics)) : {};
+  let mechChanged = false;
+  if (a.stampsForReward != null) {
+    if (tpl.type !== "stamp") throw httpErr("Only stamp cards have a stamp count.", 400);
+    const n = Math.round(Number(a.stampsForReward));
+    if (!(n >= 2 && n <= 30)) throw httpErr("Stamps for the reward must be between 2 and 30.", 400);
+    mech.stampsForReward = n; mechChanged = true; did.push(`${n} stamps for the reward`);
+    if (mech.reward && typeof mech.reward === "object") mech.reward.stamps = String(n);
+  }
+  if (a.rewardName != null || a.rewardText != null) {
+    if (tpl.type !== "stamp") throw httpErr("Changing the reward here works on stamp cards. Change it in Boomerang for this card type.", 400);
+    const r0 = mech.reward && typeof mech.reward === "object" ? mech.reward : {};
+    const name = a.rewardName != null ? cleanText(a.rewardName, 60) : r0.name;
+    if (!name) throw httpErr("Say what the reward is.", 400);
+    mech.reward = { ...r0, name, description: a.rewardText != null ? cleanText(a.rewardText, 200) : r0.description || name,
+      newStampText: r0.newStampText && /\{#\}/.test(r0.newStampText) ? r0.newStampText : "You got a stamp! {#} more to your reward.",
+      newRewardText: r0.newRewardText || `Your reward is ready: ${name}!`, stamps: String(mech.stampsForReward || r0.stamps || 10) };
+    delete mech.reward.id;
+    mechChanged = true; did.push(`reward: ${name}`);
+  }
+  if (mechChanged) patch.mechanics = mech;
+  if (a.colours && typeof a.colours === "object") {
+    const ap = {};
+    APPEARANCE_COLOURS.forEach((k) => { const v = cleanHex(a.colours[k]); if (v) ap[k] = v; });
+    if (Object.keys(ap).length) { patch.appearance = ap; did.push("colours"); }
+  }
+  // Links on the back of the card: the card's own links are sent back as they are (a list replaces them),
+  // a link with the same label is updated, new ones go at the end. Web links only.
+  if (Array.isArray(a.links)) {
+    const add = a.links.slice(0, 5).map((l) => ({ label: cleanText(l && (l.label || l.title), 40), value: cleanUrl(l && (l.url || l.value)) })).filter((l) => l.label && l.value);
+    if (add.length) {
+      const have = Array.isArray(tpl.usefulLinks) ? tpl.usefulLinks : [];
+      if (have.some((l) => !l || !l.type || l.type === "none")) throw httpErr("This card has an old-style link Boomerang won't take back. Add the link in Boomerang instead.", 409);
+      const list = have.map((l) => ({ ...(l.id != null ? { id: l.id } : {}), type: l.type, label: l.label || "", value: l.value || "" }));
+      add.forEach((l) => { const i = list.findIndex((x) => x.label.toLowerCase() === l.label.toLowerCase()); if (i >= 0) list[i] = { ...list[i], type: "url", value: l.value }; else list.push({ type: "url", label: l.label, value: l.value }); });
+      patch.usefulLinks = list.slice(0, 10); did.push(`link${add.length === 1 ? "" : "s"}: ${add.map((l) => l.label).join(", ")}`);
+    }
+  }
+  const wb0 = tpl.welcomeBonuses && typeof tpl.welcomeBonuses === "object" ? tpl.welcomeBonuses : {};
+  const unit = tpl.type === "stamp" ? "stamps" : "points";
+  const bonus = (v, what) => { const n = Math.round(Number(v)); if (!(n >= 0 && n <= 20)) throw httpErr(`The ${what} gift must be 0 to 20.`, 400); return { stamps: unit === "stamps" ? n : 0, points: unit === "points" ? n : 0 }; };
+  if (a.welcomeStamps != null || a.birthdayStamps != null) {
+    const wb = { ...wb0, trigger: wb0.trigger || "cardIssue" };
+    if (a.welcomeStamps != null) { wb.initial = bonus(a.welcomeStamps, "welcome"); did.push(`welcome gift ${a.welcomeStamps}`); }
+    if (a.birthdayStamps != null) { wb.birthday = bonus(a.birthdayStamps, "birthday"); did.push(`birthday gift ${a.birthdayStamps}`); }
+    patch.welcomeBonuses = wb;
+  }
+  if (!did.length) throw httpErr("Nothing to change on the card.", 400);
+  return { patch, did };
+}
+// Only what the AI needs, never keys or customer lists.
+async function assistContext(ctx) {
+  const t = await bm(`/templates/${ctx.tid}`, {}, ctx.k);
+  if (!t.ok || !t.body || !t.body.data) throw new Error(bmError(t, "Reading the card"));
+  const tpl = t.body.data, m = tpl.mechanics || {}, rw = m.reward || {};
+  const card = { name: tpl.name, type: tpl.type, status: tpl.status || null, stampsForReward: m.stampsForReward || null,
+    reward: rw.name ? { name: rw.name, text: rw.description || "" } : null, description: tpl.description || "", howToUse: tpl.usageDescription || "",
+    colours: Object.fromEntries(APPEARANCE_COLOURS.map((k) => [k, (tpl.appearance || {})[k]]).filter(([, v]) => v)),
+    links: (tpl.usefulLinks || []).map((l) => ({ type: l.type, label: l.label || "", value: l.value || "" })).filter((l) => l.value),
+    welcomeGift: tpl.welcomeBonuses && tpl.welcomeBonuses.initial || null, birthdayGift: tpl.welcomeBonuses && tpl.welcomeBonuses.birthday || null,
+    referral: tpl.referralProgram ? { on: !!tpl.referralProgram.enabled } : null };
+  const [cards, st, mg] = await Promise.all([
+    allCards(ctx).catch(() => null),
+    autoState(ctx).catch(() => null),
+    bm("/managers?itemsPerPage=100", {}, ctx.k).catch(() => null),
+  ]);
+  let stats = null; try { stats = await autoStats(ctx); } catch (_) { /* fine */ }
+  const now = Date.now(), m0 = new Date(new Date(now + 2 * 3600e3).toISOString().slice(0, 7) + "-01T00:00:00+02:00").getTime();
+  const members = cards ? {
+    total: cards.length,
+    joinedThisMonth: cards.filter((c) => Date.parse(c.createdAt || "") >= m0).length,
+    rewardsWaiting: cards.reduce((s, c) => s + (Number(c.balance && c.balance.numberRewardsUnused) || 0), 0),
+    oneAway: cards.filter((c) => Number(c.balance && c.balance.stampsBeforeReward) === 1).length,
+    quiet30: cards.filter((c) => { const l = Date.parse(c.lastStampEarnedAt || c.createdAt || ""); return l && now - l > 30 * 864e5; }).length,
+  } : null;
+  return { card, members,
+    automations: st ? AUTO_IDS.map((id) => { const r = autoRow(st, id, stats && stats.sentBy); return { id, on: !!r.on, message: r.message || "", n: r.n }; }) : null,
+    staff: mg && mg.ok ? ((mg.body && mg.body.data) || []).map((x) => ({ name: x.fullName || "", email: x.email || "", active: x.isActive !== false })) : null,
+    last30: stats ? { autoPushesSent: stats.sent, cameBack: stats.cameBack, rewardsClaimed: stats.rewards } : null,
+    installLink: ctx.cs.installLink || "", companyName: ctx.cs.companyName || "" };
+}
+router.get("/assist/context", async (req, res) => {
+  const ctx = await autoCtx(req, res, String(req.query.leadId || ""));
+  if (!ctx) return;
+  try { res.json(await assistContext(ctx)); }
+  catch (e) { res.status(e.code && e.code < 500 ? e.code : 502).json({ error: String(e.message || e).slice(0, 400) }); }
+});
+router.post("/assist/run", async (req, res) => {
+  const b = req.body || {};
+  const action = String(b.action || ""), a = b.args && typeof b.args === "object" ? b.args : {};
+  if (!ASSIST_ACTIONS.includes(action)) return res.status(400).json({ error: "The AI asked for something this bar can't do. Do it in Boomerang." });
+  const ctx = await autoCtx(req, res, b.leadId);
+  if (!ctx) return;
+  const log = (extra) => console.log("boomerang assist", JSON.stringify({ lead: ctx.row.id, template: ctx.cs.templateId, action, ...extra }));
+  try {
+    let out;
+    if (action === "push_all" || action === "push_one") {
+      const message = cleanText(a.message, 300);
+      if (message.length < 3) throw httpErr("Write the message first.", 400);
+      const body = { message, templateId: Number(decodeURIComponent(ctx.tid)) };
+      if (a.at) {
+        const at = Date.parse(a.at);
+        if (!at || at < Date.now() - 60e3 || at > Date.now() + 60 * 864e5) throw httpErr("The send time must be within the next 60 days.", 400);
+        if (at > Date.now() + 2 * 60e3) body.scheduledAt = new Date(at).toISOString().replace(/\.\d{3}Z$/, "+00:00");
+      }
+      let to = "every member", n = null;
+      if (action === "push_one") { const c = await findMember(ctx, a.who); body.cardId = c.id; to = memberOut(c).name; }
+      else { try { n = (await allCards(ctx)).length; } catch (_) { /* send anyway */ } if (n === 0) throw httpErr("This card has no members yet, so there's no one to send to.", 400); }
+      const r = await bm("/pushes", { method: "POST", body: JSON.stringify(body) }, ctx.k);
+      if (!r.ok) throw new Error(bmError(r, "Sending the message"));
+      log({ to: action === "push_one" ? "one" : "all", scheduled: !!body.scheduledAt });
+      out = { done: `${body.scheduledAt ? "Scheduled" : "Sent"} to ${to}${n != null ? ` (${n})` : ""}: “${message.slice(0, 80)}${message.length > 80 ? "…" : ""}”`, members: n, scheduledAt: body.scheduledAt || null };
+    } else if (action === "stamps") {
+      const n = Math.round(Number(a.n));
+      if (!n || Math.abs(n) > 20) throw httpErr("Give 1 to 20 stamps (or take off 1 to 20).", 400);
+      const c = await findMember(ctx, a.who);
+      if (c.type && c.type !== "stamp") throw httpErr("This card doesn't use stamps.", 400);
+      const r = await bm(`/cards/${encodeURIComponent(c.id)}/${n > 0 ? "add-stamp" : "subtract-stamp"}`, { method: "POST", body: JSON.stringify({ stamps: Math.abs(n), comment: cleanText(a.note || "From the Hub", 120) }) }, ctx.k);
+      if (!r.ok) throw new Error(bmError(r, n > 0 ? "Adding the stamps" : "Taking off the stamps"));
+      const after = r.body && r.body.data ? memberOut(r.body.data) : memberOut(c);
+      log({ n });
+      out = { done: `${n > 0 ? `Added ${n}` : `Took off ${-n}`} stamp${Math.abs(n) === 1 ? "" : "s"} for ${after.name}${after.stamps != null ? ` (now ${after.stamps})` : ""}`, member: after };
+    } else if (action === "find") {
+      const c = await findMember(ctx, a.who);
+      out = { done: "Found them", member: memberOut(c) };
+    } else if (action === "card_update") {
+      const t = await bm(`/templates/${ctx.tid}`, {}, ctx.k);
+      if (!t.ok || !t.body || !t.body.data) throw new Error(bmError(t, "Reading the card"));
+      const { patch, did } = cardPatch(t.body.data, a);
+      const r = await bm(`/templates/${ctx.tid}`, { method: "PATCH", body: JSON.stringify(patch) }, ctx.k);
+      if (!r.ok) throw new Error(bmError(r, "Changing the card"));
+      log({ did });
+      out = { done: `Card changed: ${did.join(", ")}` };
+    } else if (action === "automation") {
+      const item = await setAutomation(ctx, a);
+      out = { done: `${item.id} is ${item.on ? "on" : "off"}`, item };
+    } else if (action === "staff_add") {
+      const body = managerInput(a);
+      const m = await addManager(ctx.k, body, ctx.cs.companyId || "main");
+      out = { done: `Added ${m.fullName}. Boomerang emailed them a login link.`, manager: m };
+    }
+    res.json({ ok: true, action, ...out });
   } catch (e) { res.status(e.code && e.code < 500 ? e.code : 502).json({ error: String(e.message || e).slice(0, 400) }); }
 });
 
@@ -620,4 +839,4 @@ module.exports = router;
 module.exports.cleanTemplate = cleanTemplate;
 module.exports.coverBase64 = coverBase64;
 // Shared with client-dash-routes.js (the client's live dashboard, Hub v368).
-module.exports.internals = { bm, keyFor, loadLead, isOwner, autoState, autoRow, autoStats, AUTO_IDS };
+module.exports.internals = { bm, keyFor, loadLead, isOwner, autoState, autoRow, autoStats, AUTO_IDS, cardPatch };
