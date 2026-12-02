@@ -643,8 +643,13 @@ router.post("/automations", async (req, res) => {
 //     card_update  {description?, howToUse?, stampsForReward?, rewardName?, rewardText?, colours?, links?, welcomeStamps?, birthdayStamps?}
 //     automation   {id, on?, message?, n?}    the same switches as step 5
 //     staff_add    {fullName, email, phone?}  Boomerang emails them a login link
+//     api          {method, path, query?, body?}   (Hub v383) ANY Boomerang v2 call inside THIS client's
+//                  sub-account (its own key, so nothing else is reachable). Agency-level paths (companies,
+//                  tariffs, white label, agency profile, marketplace, webhooks, integrations) are refused, and
+//                  so is deleting the client's own card. Keys/secrets are stripped from what comes back.
+//     api_docs     {method?, path}            (Hub v383) read only: that endpoint's fields from Boomerang's own spec
 // Same rules as everything here: owner, his own Rewards deal, built card, the sub-account's own key.
-const ASSIST_ACTIONS = ["push_all", "push_one", "stamps", "find", "card_update", "automation", "staff_add"];
+const ASSIST_ACTIONS = ["push_all", "push_one", "stamps", "find", "card_update", "automation", "staff_add", "api", "api_docs"];
 const digits = (v) => String(v == null ? "" : v).replace(/\D/g, "");
 const za9 = (v) => { const d = digits(v); return d.length >= 9 ? d.slice(-9) : ""; };   // last 9 digits: 082… / 27 82… / +27 82… all match
 const memberOut = (c) => {
@@ -749,12 +754,89 @@ function cardPatch(tpl, a) {
   if (!did.length) throw httpErr("Nothing to change on the card.", 400);
   return { patch, did };
 }
+
+// ---- Ask AI: the whole Boomerang API (Hub v383, 2 Dec 2026) ----------------------------------------
+// Kavir expected Ask AI to run Boomerang for him ("change the daily stamp limit" was refused). The 7
+// shortcuts above stay; "api" opens every endpoint of the client's sub-account. Safety: the sub-account's
+// own key (one client only), a short block list, path shape checked, secrets stripped, Approve in the Hub
+// for anything that isn't a GET.
+const API_METHODS = ["GET", "POST", "PATCH", "PUT", "DELETE"];
+const API_BLOCK = [/^\/companies(\/|$)/, /^\/tariffs(\/|$)/, /^\/white-label(\/|$)/, /^\/profile\/agency(\/|$)/, /^\/marketplace(\/|$)/, /^\/webhooks(\/|$)/];
+function apiPath(ctx, method, rawPath, query) {
+  let p = String(rawPath || "").trim();
+  if (/^[a-z]+:\/\//i.test(p)) { if (!/^https:\/\/api\.digitalwallet\.cards\//i.test(p)) throw httpErr("That isn't a Boomerang API path.", 400); p = p.replace(/^https:\/\/[^/]+/i, ""); }
+  p = p.replace(/^\/?api\/v2(?=\/)/, "");
+  if (!p.startsWith("/")) p = "/" + p;
+  let qs = "";
+  const qi = p.indexOf("?"); if (qi >= 0) { qs = p.slice(qi + 1); p = p.slice(0, qi); }
+  p = p.replace(/\{(templateId|template_id|tid)\}/gi, String(ctx.tid)).replace(/\/+$/, "") || "/";
+  if (!/^\/[A-Za-z0-9/_.-]*$/.test(p) || /\.\./.test(p) || p.length > 200) throw httpErr("That isn't a Boomerang API path.", 400);
+  if (API_BLOCK.some((re) => re.test(p))) throw httpErr("That part of Boomerang is the agency's own account (sub-accounts, plans, white label, webhooks). Do it in Boomerang.", 403);
+  if (/^\/external-services(\/|$)/.test(p) && method !== "GET") throw httpErr("Connecting outside services is done in Boomerang.", 403);
+  if (method === "DELETE" && p === `/templates/${ctx.tid}`) throw httpErr("Deleting the client's whole card is done in Boomerang, not here.", 403);
+  const params = new URLSearchParams(qs);
+  if (query && typeof query === "object") Object.entries(query).slice(0, 20).forEach(([k, v]) => { if (v != null && v !== "") params.set(String(k).slice(0, 60), String(v).slice(0, 200)); });
+  const q = params.toString();
+  return p + (q ? `?${q}` : "");
+}
+const SECRET_KEY = /api[-_]?key|secret|password|token|signature/i;
+function scrub(v, depth = 0) {
+  if (depth > 12) return null;
+  if (Array.isArray(v)) return v.map((x) => scrub(x, depth + 1));
+  if (v && typeof v === "object") { const o = {}; Object.entries(v).forEach(([k, x]) => { if (!SECRET_KEY.test(k)) o[k] = scrub(x, depth + 1); }); return o; }
+  if (typeof v === "string" && v.length > 400 && /^[A-Za-z0-9+/=]+$/.test(v.slice(0, 400))) return `[${v.length} chars of image data]`;
+  return v;
+}
+// Boomerang's own OpenAPI spec (public). Read once, kept 12 hours.
+let _spec = null;
+async function apiSpec() {
+  if (_spec && _spec.until > Date.now()) return _spec.doc;
+  const r = await _fetch(`${BASE}/docs/json`, { headers: { Accept: "application/json" } });
+  if (!r.ok) throw new Error(`Boomerang's API docs answered ${r.status}.`);
+  const doc = await r.json();
+  _spec = { doc, until: Date.now() + 12 * 3600e3 };
+  return doc;
+}
+function specDeref(doc, node, depth = 0, seen = new Set()) {
+  if (!node || typeof node !== "object" || depth > 7) return node;
+  if (node.$ref) {
+    if (seen.has(node.$ref)) return { ref: node.$ref.split("/").pop() };
+    const t = node.$ref.replace(/^#\//, "").split("/").reduce((o, k) => (o ? o[k] : null), doc);
+    return specDeref(doc, t, depth + 1, new Set([...seen, node.$ref]));
+  }
+  if (Array.isArray(node)) return node.map((x) => specDeref(doc, x, depth + 1, seen));
+  const o = {};
+  Object.entries(node).forEach(([k, v]) => { if (k !== "example" && k !== "examples" && k !== "xml") o[k] = specDeref(doc, v, depth + 1, seen); });
+  return o;
+}
+async function apiDocs(method, rawPath) {
+  const doc = await apiSpec();
+  const want = String(rawPath || "").trim().replace(/^\/?api\/v2(?=\/)/, "").split("?")[0].replace(/\/+$/, "");
+  const segs = want.split("/").filter(Boolean);
+  const m = method ? String(method).toLowerCase() : "";
+  const hits = [];
+  Object.entries(doc.paths || {}).forEach(([p, ops]) => {
+    const ps = p.replace(/^\/api\/v2/, "").split("/").filter(Boolean);
+    if (ps.length !== segs.length || !ps.every((s, i) => /^\{.+\}$/.test(s) || /^\{.+\}$/.test(segs[i]) || s === segs[i])) return;
+    Object.entries(ops).forEach(([meth, op]) => { if (API_METHODS.includes(meth.toUpperCase()) && (!m || m === meth)) hits.push({ method: meth.toUpperCase(), path: p.replace(/^\/api\/v2/, ""), op }); });
+  });
+  if (!hits.length) throw httpErr(`Boomerang's API has no ${method ? method.toUpperCase() + " " : ""}${want || "(no path)"}.`, 404);
+  const out = hits.slice(0, 3).map(({ method: mm, path, op }) => {
+    const body = op.requestBody && op.requestBody.content && (op.requestBody.content["application/json"] || Object.values(op.requestBody.content)[0]);
+    return { method: mm, path, summary: op.summary || "", about: String(op.description || "").slice(0, 1500),
+      params: (op.parameters || []).map((x) => specDeref(doc, x)).map((x) => ({ name: x.name, in: x.in, required: !!x.required, about: String(x.description || "").slice(0, 160), type: x.schema && (x.schema.type || x.schema.enum) })),
+      body: body && body.schema ? specDeref(doc, body.schema) : null };
+  });
+  return JSON.stringify(out).slice(0, 9000);
+}
 // Only what the AI needs, never keys or customer lists.
 async function assistContext(ctx) {
   const t = await bm(`/templates/${ctx.tid}`, {}, ctx.k);
   if (!t.ok || !t.body || !t.body.data) throw new Error(bmError(t, "Reading the card"));
   const tpl = t.body.data, m = tpl.mechanics || {}, rw = m.reward || {};
-  const card = { name: tpl.name, type: tpl.type, status: tpl.status || null, stampsForReward: m.stampsForReward || null,
+  const card = { templateId: tpl.id != null ? tpl.id : Number(decodeURIComponent(ctx.tid)), name: tpl.name, type: tpl.type, status: tpl.status || null, isActive: tpl.isActive != null ? !!tpl.isActive : null,
+    scannerLimits: m.scanner ? { stampAccrualLimitPerDay: m.scanner.stampAccrualLimitPerDay ?? null, usageLimitPerDay: m.scanner.usageLimitPerDay ?? null, requirePurchaseSum: m.scanner.requirePurchaseSum ?? null } : null,
+    accrual: m.accrual || null, stampsForReward: m.stampsForReward || null,
     reward: rw.name ? { name: rw.name, text: rw.description || "" } : null, description: tpl.description || "", howToUse: tpl.usageDescription || "",
     colours: Object.fromEntries(APPEARANCE_COLOURS.map((k) => [k, (tpl.appearance || {})[k]]).filter(([, v]) => v)),
     links: (tpl.usefulLinks || []).map((l) => ({ type: l.type, label: l.label || "", value: l.value || "" })).filter((l) => l.value),
@@ -835,6 +917,25 @@ router.post("/assist/run", async (req, res) => {
     } else if (action === "automation") {
       const item = await setAutomation(ctx, a);
       out = { done: `${item.id} is ${item.on ? "on" : "off"}`, item };
+    } else if (action === "api") {
+      const method = String(a.method || "GET").toUpperCase();
+      if (!API_METHODS.includes(method)) throw httpErr("Method must be GET, POST, PATCH, PUT or DELETE.", 400);
+      const path = apiPath(ctx, method, a.path, a.query);
+      let body;
+      if (method !== "GET" && method !== "DELETE" && a.body != null) {
+        if (typeof a.body !== "object") throw httpErr("The body must be JSON.", 400);
+        body = JSON.stringify(a.body);
+        if (body.length > 60000) throw httpErr("That change is too big to send in one go.", 400);
+      }
+      const r = await bm(path, { method, ...(body ? { body } : {}) }, ctx.k);
+      log({ api: `${method} ${path.split("?")[0]}`, status: r.status });
+      if (!r.ok) throw new Error(bmError(r, `${method} ${path.split("?")[0]}`));
+      const data = scrub(r.body);
+      const txt = JSON.stringify(data == null ? {} : data);
+      out = { done: method === "GET" ? `Read ${path.split("?")[0]}` : `${method} ${path.split("?")[0]} → ${r.status} OK`, status: r.status,
+        data: txt.length > 9000 ? txt.slice(0, 9000) + "…(cut)" : txt };
+    } else if (action === "api_docs") {
+      out = { done: "Read the API docs", data: await apiDocs(a.method, a.path) };
     } else if (action === "staff_add") {
       const body = managerInput(a);
       const m = await addManager(ctx.k, body, ctx.cs.companyId || "main");
@@ -848,4 +949,4 @@ module.exports = router;
 module.exports.cleanTemplate = cleanTemplate;
 module.exports.coverBase64 = coverBase64;
 // Shared with client-dash-routes.js (the client's live dashboard, Hub v368).
-module.exports.internals = { bm, keyFor, loadLead, isOwner, autoState, autoRow, autoStats, AUTO_IDS, cardPatch };
+module.exports.internals = { apiPath, scrub, bm, keyFor, loadLead, isOwner, autoState, autoRow, autoStats, AUTO_IDS, cardPatch };

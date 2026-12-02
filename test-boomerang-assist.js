@@ -19,6 +19,14 @@ const cards = [
   { id: "430556-818-972", type: "stamp", createdAt: "2026-01-01T00:00:00Z", lastStampEarnedAt: "2026-01-02T00:00:00Z", customer: { firstName: "Sipho", surname: "Dube", phone: "+27 83 555 1234" }, balance: { numberStampsTotal: 9, stampsBeforeReward: 1, numberRewardsUnused: 1 } },
   { id: "c3", type: "stamp", createdAt: "2026-01-01T00:00:00Z", customer: { firstName: "Sipho", surname: "Mokoena", phone: "27840000000" }, balance: { numberStampsTotal: 2, stampsBeforeReward: 8, numberRewardsUnused: 0 } },
 ];
+let specReads = 0;
+const SPEC = { paths: {
+  "/api/v2/templates/{id}": { patch: { summary: "Partially update a template", description: "Lists replace.", parameters: [{ $ref: "#/components/parameters/Id" }],
+    requestBody: { content: { "application/json": { schema: { $ref: "#/components/schemas/TplPatch" } } } } }, get: { summary: "Get template" } },
+  "/api/v2/locations": { get: { summary: "List locations" }, post: { summary: "Create location" } } },
+  components: { parameters: { Id: { name: "id", in: "path", required: true, schema: { type: "integer" } } },
+    schemas: { TplPatch: { type: "object", properties: { mechanics: { type: "object", properties: { scanner: { $ref: "#/components/schemas/Scanner" } } } } },
+      Scanner: { type: "object", properties: { stampAccrualLimitPerDay: { type: "integer" }, usageLimitPerDay: { type: "integer" } } } } } };
 const calls = []; let patches = []; let pushes = []; let managers = [];
 const J = (status, body) => ({ ok: status < 300, status, json: async () => body });
 router._setFetch(async (url, opts = {}) => {
@@ -27,6 +35,7 @@ router._setFetch(async (url, opts = {}) => {
   if (url.startsWith("https://sb.test/rest/v1/profiles")) { const id = decodeURIComponent(url.match(/id=eq\.([^&]+)/)[1]); return J(200, roles[id] ? [{ role: roles[id] }] : []); }
   if (url.startsWith("https://sb.test/rest/v1/leads")) { const id = decodeURIComponent(url.match(/id=eq\.([^&]+)/)[1]); return J(200, leads[id] ? [leads[id]] : []); }
   const p = url.replace("https://api.digitalwallet.cards/api/v2", ""); let mm;
+  if (p === "/docs/json") { specReads++; return J(200, SPEC); }
   if (p.startsWith("/companies?")) return J(200, { data: [{ id: 900, name: "Café", apiKey: "SUB-900" }], meta: { totalItems: 1 } });
   if (k !== "SUB-900") return J(401, { message: "API key is invalid" });
   if (p === "/templates/777" && m === "GET") return J(200, { data: tpl });
@@ -42,6 +51,8 @@ router._setFetch(async (url, opts = {}) => {
   if (p === "/pushes" && m === "POST") { pushes.push(JSON.parse(opts.body)); return J(201, { data: { id: "p1" } }); }
   if (p.startsWith("/pushes?")) return J(200, { data: [] });
   if (p.startsWith("/templates/777/statistics/rewards")) return J(200, { data: [{ redeemed: 3 }] });
+  if (p.startsWith("/locations") && m === "GET") return J(200, { data: [{ id: 3, name: "Main st", apiKey: "LEAK" }], meta: { totalItems: 1 } });
+  if (p === "/locations" && m === "POST") return J(201, { data: { id: 4, ...JSON.parse(opts.body) } });
   if (p.startsWith("/managers?")) return J(200, { data: [{ id: 1, fullName: "Zoe Till", email: "zoe@cafe.co", isActive: true }] });
   if (p === "/managers" && m === "POST") { const b = JSON.parse(opts.body); managers.push(b); return J(201, { data: { id: 2, ...b } }); }
   return J(404, {});
@@ -157,6 +168,39 @@ router._setFetch(async (url, opts = {}) => {
   check("staff added with login email", x.status === 200 && managers[0] && managers[0].sendRegistrationEmail === true && managers[0].phone === "27821234567", JSON.stringify(x.j));
   x = await run("staff_add", { fullName: "No Email" });
   check("staff without email refused", x.status === 400 && managers.length === 1);
+
+  // v383 — the whole Boomerang API
+  patches = []; const before = calls.length;
+  x = await run("api", { method: "PATCH", path: "/api/v2/templates/{templateId}", body: { name: "Café Rewards", type: "stamp", mechanics: { scanner: { stampAccrualLimitPerDay: 3 } } } });
+  check("api: daily stamp limit PATCH reaches the card", x.status === 200 && patches[0] && patches[0].mechanics.scanner.stampAccrualLimitPerDay === 3, JSON.stringify(x.j));
+  check("api: {templateId} filled and /api/v2 stripped", calls.slice(before).some((c) => c.m === "PATCH" && c.url.endsWith("/api/v2/templates/777")));
+  check("api: sub-account key used", calls.slice(before).filter((c) => c.url.includes("/templates/777")).every((c) => c.k === "SUB-900"));
+  x = await run("api", { method: "GET", path: "/locations", query: { itemsPerPage: 50 } });
+  check("api: GET returns data", x.status === 200 && /Main st/.test(x.j.data), JSON.stringify(x.j));
+  check("api: secrets stripped", !/LEAK|apiKey/.test(x.j.data), x.j.data);
+  check("api: query passed", calls.some((c) => /\/locations\?itemsPerPage=50/.test(c.url)));
+  x = await run("api", { method: "POST", path: "/locations", body: { name: "Mall branch" } });
+  check("api: POST creates", x.status === 200 && /201 OK/.test(x.j.done), JSON.stringify(x.j));
+  const n0 = calls.length;
+  for (const [m, p] of [["GET", "/companies"], ["DELETE", "/companies/900"], ["GET", "/tariffs"], ["PATCH", "/white-label/branding/dashboard"], ["POST", "/webhooks"], ["PATCH", "/profile/agency"], ["PUT", "/external-services/x"], ["DELETE", "/templates/777"], ["GET", "/templates/../companies"], ["GET", "https://evil.example/x"]]) {
+    x = await run("api", { method: m, path: p });
+    check(`api: ${m} ${p} refused`, x.status >= 400 && x.status < 500, `HTTP ${x.status}`);
+  }
+  check("api: refused calls never reached Boomerang with the sub key", !calls.slice(n0).some((c) => c.k === "SUB-900" && /companies|tariffs|white-label|webhooks|agency|external|evil/.test(c.url) || (c.m === "DELETE" && /templates\/777$/.test(c.url))));
+  x = await run("api", { method: "TRACE", path: "/cards" });
+  check("api: odd method refused", x.status === 400);
+  x = await run("api", { method: "PATCH", path: "/templates/777", body: "x" });
+  check("api: non-JSON body refused", x.status === 400);
+  x = await run("api_docs", { method: "patch", path: "/templates/777" });
+  check("api_docs: finds the endpoint by real id", x.status === 200 && /Partially update a template/.test(x.j.data), JSON.stringify(x.j).slice(0, 200));
+  check("api_docs: $refs resolved to the scanner fields", /stampAccrualLimitPerDay/.test(x.j.data));
+  x = await run("api_docs", { path: "/locations" });
+  check("api_docs: no method = every method", x.status === 200 && /List locations/.test(x.j.data) && /Create location/.test(x.j.data));
+  x = await run("api_docs", { path: "/nope" });
+  check("api_docs: unknown path → 404", x.status === 404);
+  check("api_docs: spec read once (cached)", specReads === 1, String(specReads));
+  r = await go("/assist/context?leadId=L1"); const c2 = await r.json();
+  check("context: templateId for the AI", c2.card && c2.card.templateId === 777);
 
   // The step-5 route still works after the refactor
   r = await go("/automations", { body: { leadId: "L1", id: "comeback", n: 30 } });
