@@ -1213,7 +1213,9 @@ router.post("/remind/test", async (req, res) => {
     const text = String((req.body && req.body.text) || "").trim().slice(0, 200) || "Your reminder";
     const subs = await subsFor(uid);
     if (!subs.length) return res.status(404).json({ error: "turn notifications on for this device first" });
-    const out = await sendTo(subs, { ...remindPayload({ id: "test", text, time: "" }, (await loadTemplates()).tpls), tag: "remind-test" }, { urgency: "high" });
+    const link = remindLink(req.body && req.body.link);
+    const linkLabel = String((req.body && req.body.linkLabel) || "").trim().slice(0, 30) || "Open link";
+    const out = await sendTo(subs, { ...remindPayload({ id: "test", text, time: "", ...(link ? { link, linkLabel } : {}) }, (await loadTemplates()).tpls), tag: "remind-test" }, { urgency: "high" });
     res.json({ ok: true, devices: subs.length, ...out });
   } catch (e) {
     res.status(500).json({ error: e.message || "test failed" });
