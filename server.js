@@ -58,6 +58,7 @@ app.get("/health", (_req, res) => res.json({
 // (shared secret), and the status checks the Hub's diagnostics read.
 const PUBLIC_ROUTES = [
   ["GET", /^\/api\/push\/key$/],            // VAPID PUBLIC key — public by definition
+  ["GET", /^\/api\/pcloud\/open\/\d+\/\d+\/[0-9a-f]{32}$/],   // Vault Open/preview — HMAC-signed, expiring, one file (pcloud-routes.js)
   ["GET", /^\/api\/push\/health$/],
   ["POST", /^\/api\/push\/sweep$/],          // x-sweep-secret
   ["POST", /^\/api\/push\/snooze$/],         // the service worker's own push endpoint must be a saved subscription; re-sends only to it (snooze-routes.js)

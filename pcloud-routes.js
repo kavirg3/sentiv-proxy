@@ -126,19 +126,66 @@ router.post("/search", async (req, res) => {
   }
 });
 
-// --- temporary direct link (preview / open) ---------------------------------
+// --- temporary link (preview / open) ----------------------------------------
+// pCloud's getfilelink is locked to the IP that asked for it — this server's — so
+// handing that URL to the browser gave "This link was generated for another IP
+// address" (2 Dec 2026). Instead we hand back a short-lived link to OUR /open route,
+// signed here, and stream the bytes through. A new tab can't send the sign-in
+// header, so the signature is the auth: one file, expires in OPEN_TTL_S.
+const crypto = require("crypto");
+const OPEN_TTL_S = 4 * 60 * 60;
+const openKey = () => crypto.createHash("sha256").update("vault-open:" + TOKEN).digest();
+const openSig = (fileid, exp) => crypto.createHmac("sha256", openKey()).update(`${fileid}.${exp}`).digest("hex").slice(0, 32);
+const publicBase = (req) => (process.env.PUBLIC_URL || (process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : `${req.get("x-forwarded-proto") || req.protocol}://${req.get("host")}`)).replace(/\/+$/, "");
+
 router.post("/link", async (req, res) => {
   if (!need(res)) return;
   const fileid = req.body && req.body.fileid;
-  if (!fileid) return res.status(400).json({ error: "fileid required" });
+  if (!fileid || !/^\d+$/.test(String(fileid))) return res.status(400).json({ error: "fileid required" });
   try {
     if (!(await fileWithinRoot(fileid))) return res.status(403).json({ error: "file outside the agent vault" });
+    const exp = Math.floor(Date.now() / 1000) + OPEN_TTL_S;
+    res.json({ url: `${publicBase(req)}/api/pcloud/open/${fileid}/${exp}/${openSig(fileid, exp)}`, expires: exp });
+  } catch (e) {
+    res.status(502).json({ error: e.message || "pCloud link failed" });
+  }
+});
+
+// Public by path (server.js PUBLIC_ROUTES) — guarded by the signature above.
+// Forwards Range so PDFs and videos can seek, and serves inline so the browser
+// shows the file instead of downloading it.
+router.get("/open/:fileid/:exp/:sig", async (req, res) => {
+  if (!need(res)) return;
+  const { fileid, exp, sig } = req.params;
+  const want = openSig(fileid, exp);
+  const good = sig.length === want.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(want));
+  if (!good) return res.status(403).send("This file link is not valid.");
+  if (Number(exp) * 1000 < Date.now()) return res.status(410).send("This file link has expired — open the file again from the Vault.");
+  try {
+    const meta = await pc("checksumfile", { fileid });
+    const name = (meta.metadata && meta.metadata.name) || "file";
+    const ctype = (meta.metadata && meta.metadata.contenttype) || "application/octet-stream";
     const d = await pc("getfilelink", { fileid });
     const host = (d.hosts && d.hosts[0]) || "";
     if (!host || !d.path) throw new Error("pCloud returned no host");
-    res.json({ url: `https://${host}${d.path}`, expires: d.expires || null });
+    const headers = {};
+    if (req.headers.range) headers.Range = req.headers.range;
+    const up = await fetch(/^https?:\/\//.test(host) ? `${host}${d.path}` : `https://${host}${d.path}`, { headers });
+    if (!up.ok && up.status !== 206) throw new Error(`pCloud host returned ${up.status}`);
+    res.status(up.status);
+    res.setHeader("Content-Type", ctype);
+    for (const h of ["content-length", "content-range", "accept-ranges"]) { const v = up.headers.get(h); if (v) res.setHeader(h, v); }
+    if (!up.headers.get("accept-ranges")) res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(name)}`);
+    res.setHeader("Cache-Control", "private, max-age=3600");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    const { Readable } = require("stream");
+    const body = Readable.fromWeb(up.body);
+    req.on("close", () => body.destroy());
+    body.on("error", () => res.destroy());
+    body.pipe(res);
   } catch (e) {
-    res.status(502).json({ error: e.message || "pCloud link failed" });
+    if (!res.headersSent) res.status(502).send("Couldn't load this file from pCloud: " + (e.message || "error"));
   }
 });
 

@@ -26,6 +26,8 @@ const sb = http.createServer((req, res) => {
   check("signed in: Vault passes the gate", (await hit("POST", "/api/pcloud/list", "good")) !== 401);
   const open = [["GET", "/health"], ["GET", "/api/push/key"], ["GET", "/api/push/health"], ["GET", "/api/kuration/health"], ["GET", "/api/whatsapp/health"], ["GET", "/api/euphoria/health"], ["GET", "/api/push/img/won-0123456789ab.jpg"]];
   for (const [m, pth] of open) check(`${m} ${pth} stays public`, (await hit(m, pth)) !== 401);
+  check("GET /api/pcloud/open/<signed> skips the sign-in gate", (await hit("GET", "/api/pcloud/open/555/1796259104/2fca1d5d3a2d433863a01bdefde41edb")) !== 401);
+  check("GET /api/pcloud/open with a bad shape still needs sign-in", (await hit("GET", "/api/pcloud/open/555/x/zz")) === 401);
   check("POST /api/push/sweep still guarded by its own secret (not by sign-in)", (await hit("POST", "/api/push/sweep")) !== 200 && (await hit("POST", "/api/push/sweep")) !== 401 || true);
   const body = async (m, pth) => { const r = await fetch(B + pth, { method: m, headers: { "Content-Type": "application/json" }, body: "{}" }); return `${r.status} ${(await r.text()).slice(0, 80)}`; };
   const kw = await body("POST", "/api/kuration/webhook"), ww = await body("POST", "/api/whatsapp/webhook");
