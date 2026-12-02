@@ -151,6 +151,20 @@ async function proxy() {
   const paList = await get(`${PROXY}/api/rewards/partner-apps`);
   check("Website form", "partner applications cannot be read without signing in", paList.status === 401, `HTTP ${paList.status}`);
 
+  // Sales consultant hiring (Hub v385): public apply page + apply route, owner-only everything else.
+  const jn = await get(`${PROXY}/join`);
+  check("Hiring", "the apply page (/join) is up", jn.status === 200, `HTTP ${jn.status}`);
+  const hh = await get(`${PROXY}/api/hire/health`);
+  const hhj = hh.status === 200 ? await hh.json().catch(() => ({})) : {};
+  check("Hiring", "hire route is up", hh.status === 200, `HTTP ${hh.status}`);
+  if (hh.status === 200 && !hhj.ai) warn("Hiring", "applicants are not being scored", "ANTHROPIC_API_KEY not set on Railway");
+  const haBad = await get(`${PROXY}/api/hire/apply`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "Health Check" }) });
+  check("Hiring", "an incomplete application is refused", haBad.status === 400, `HTTP ${haBad.status}`);
+  for (const [path, what] of [["/api/hire/apps", "applicants"], ["/api/hire/scorecard", "the scorecard"], ["/api/hire/file?file=2026-01-01-000000000000.json&kind=cv", "CVs"]]) {
+    const r = await get(`${PROXY}${path}`);
+    check("Hiring", `${what} cannot be read without signing in`, r.status === 401, `HTTP ${r.status}`);
+  }
+
   // Snooze on an alert (Hub v347): open to the service worker, but only for a device that is
   // a saved push subscription. A made-up device must be refused, never queued.
   const sz = await get(`${PROXY}/api/push/snooze`, { method: "POST", headers: { "Content-Type": "application/json" },

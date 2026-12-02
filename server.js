@@ -11,6 +11,9 @@ const app = express();
 // has parsed and discarded the stream, re-serialising the object does NOT reproduce the
 // same bytes (unicode escapes and key order differ), so every signature would fail in a
 // way that looks exactly like a wrong secret.
+// The hiring apply form carries a PDF CV and a voice note as base64, so that one path takes up
+// to 8 MB. Mounted first: once it has parsed the body, the 2 MB parser below skips the request.
+app.use("/api/hire/apply", express.json({ limit: "8mb" }));
 app.use(express.json({ limit: "2mb", verify: (req, _res, buf) => { req.rawBody = buf; } }));
 // The Digital Rewards website posts its lead form from its own address, so this one path
 // answers that site's browser check (WEBLEAD_ORIGINS) whatever ALLOWED_ORIGINS says.
@@ -43,7 +46,7 @@ const upstream = async (res, url, opts, label) => {
 app.get("/health", (_req, res) => res.json({
   ok: true,
   service: "sentiv-sales-hub-proxy",
-  routes: ["anthropic", "euphoria", "vbout", "manyreach", "repliq", "pcloud", "whatsapp", "kuration", "push", "boomerang", "payfast"],
+  routes: ["anthropic", "euphoria", "vbout", "manyreach", "repliq", "pcloud", "whatsapp", "kuration", "push", "boomerang", "payfast", "hire"],
 }));
 
 // ---- Sign-in gate (14 Oct 2026) ----------------------------------------------
@@ -79,6 +82,8 @@ const PUBLIC_ROUTES = [
   ["POST", /^\/api\/rewards\/dash\/[^/]{1,80}\/[0-9a-f]{32}\/request$/],
   ["GET", /^\/api\/rewards\/dash\/[^/]{1,80}\/[0-9a-f]{32}\/checkin$/],   // the client's monthly check-in form (Hub v373, same key)
   ["POST", /^\/api\/rewards\/dash\/[^/]{1,80}\/[0-9a-f]{32}\/checkin$/],   // the client asks for a campaign from their dashboard (same key)
+  ["POST", /^\/api\/hire\/apply$/],         // Sentiv sales consultant apply page (hire-routes.js): honeypot + limits + daily cap, files checked
+  ["GET", /^\/api\/hire\/health$/],
   ["POST", /^\/api\/rewards\/web-lead$/],   // the Digital Rewards website form: origin list + honeypot + limits (weblead-routes.js)
   ["GET", /^\/api\/euphoria\/archive\/health$/],
   ["POST", /^\/api\/euphoria\/archive\/sweep$/],  // x-archive-secret (daily GitHub Action)
@@ -125,6 +130,11 @@ app.use("/api/payfast", require("./payfast-routes"));       // Digital Rewards i
 app.use("/api/rewards", require("./client-dash-routes"));   // clients' live dashboards (Hub v368)
 app.use("/api/rewards", require("./card-brief-routes"));    // client card setup form → card briefs (29 Nov 2026)
 app.use("/api/rewards", require("./weblead-routes"));       // Digital Rewards website form → Hub leads (WEBLEAD_ORIGINS)
+// Sentiv sales consultant hiring (Hub v385): public page at /join, owner routes under /api/hire.
+const hireRoutes = require("./hire-routes");
+hireRoutes._setPush(require("./weblead-routes")._sendPush);
+app.get("/join", hireRoutes.page);
+app.use("/api/hire", hireRoutes);
 app.use("/api/boomerang", require("./boomerang-routes"));   // Digital Rewards loyalty cards (BOOMERANG_API_KEY)   // owner invites that survive email link-scanners
 
 // ---- Euphoria click-to-dial: rings the agent's extension, then the client ----
