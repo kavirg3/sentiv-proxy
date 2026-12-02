@@ -809,6 +809,25 @@ function specDeref(doc, node, depth = 0, seen = new Set()) {
   Object.entries(node).forEach(([k, v]) => { if (k !== "example" && k !== "examples" && k !== "xml") o[k] = specDeref(doc, v, depth + 1, seen); });
   return o;
 }
+// A dereferenced schema as a short shape: {field: "type — note"}, arrays as [shape]. Fits big bodies (the
+// template PATCH) into what the AI reads.
+function shape(n, depth = 0) {
+  if (!n || typeof n !== "object") return "any";
+  if (depth > 6) return "object";
+  if (n.ref) return n.ref;
+  if (Array.isArray(n.allOf)) { const o = {}; n.allOf.forEach((x) => { const sh = shape(x, depth); if (sh && typeof sh === "object" && !Array.isArray(sh)) Object.assign(o, sh); }); return o; }
+  const alt = n.oneOf || n.anyOf;
+  if (Array.isArray(alt)) { const xs = alt.filter((x) => x && x.type !== "null").slice(0, 3).map((x) => shape(x, depth)); return xs.length === 1 ? xs[0] : { oneOf: xs }; }
+  const t = Array.isArray(n.type) ? n.type.filter((x) => x !== "null")[0] : n.type;
+  if (t === "array" || n.items) return [shape(n.items, depth + 1)];
+  if (t === "object" || n.properties) {
+    const o = {}, req = new Set(n.required || []);
+    Object.entries(n.properties || {}).forEach(([k, v]) => { o[req.has(k) ? k + "*" : k] = shape(v, depth + 1); });
+    return Object.keys(o).length ? o : "object";
+  }
+  const note = String(n.description || "").replace(/\s+/g, " ").trim().slice(0, 90);
+  return `${n.enum ? n.enum.slice(0, 12).join("|") : t || "any"}${note ? ` — ${note}` : ""}`;
+}
 async function apiDocs(method, rawPath) {
   const doc = await apiSpec();
   const want = String(rawPath || "").trim().replace(/^\/?api\/v2(?=\/)/, "").split("?")[0].replace(/\/+$/, "");
@@ -823,11 +842,12 @@ async function apiDocs(method, rawPath) {
   if (!hits.length) throw httpErr(`Boomerang's API has no ${method ? method.toUpperCase() + " " : ""}${want || "(no path)"}.`, 404);
   const out = hits.slice(0, 3).map(({ method: mm, path, op }) => {
     const body = op.requestBody && op.requestBody.content && (op.requestBody.content["application/json"] || Object.values(op.requestBody.content)[0]);
-    return { method: mm, path, summary: op.summary || "", about: String(op.description || "").slice(0, 1500),
+    return { method: mm, path, summary: op.summary || "", about: String(op.description || "").slice(0, 1200),
       params: (op.parameters || []).map((x) => specDeref(doc, x)).map((x) => ({ name: x.name, in: x.in, required: !!x.required, about: String(x.description || "").slice(0, 160), type: x.schema && (x.schema.type || x.schema.enum) })),
-      body: body && body.schema ? specDeref(doc, body.schema) : null };
+      body: body && body.schema ? shape(specDeref(doc, body.schema)) : null };
   });
-  return JSON.stringify(out).slice(0, 9000);
+  const txt = JSON.stringify(out);
+  return txt.length > 12000 ? txt.slice(0, 12000) + "…(cut)" : txt;
 }
 // Only what the AI needs, never keys or customer lists.
 async function assistContext(ctx) {
