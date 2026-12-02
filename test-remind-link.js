@@ -29,5 +29,13 @@ t("hub url kept", /^https:\/\//.test(p.url));
 // no link = unchanged
 const q = R._remindPayload({ id: "r", text: "x", time: "09:00" }, {});
 t("plain unchanged", q.actions[0].action === "open" && !q.ext && !(q.links && q.links.link));
+// Digital Rewards brand
+const dr = R._remindersDue([{ ...base, brand: "rewards", link: "https://c.example/{tomorrow}" }], now);
+t("brand kept", dr[0].brand === "rewards");
+const dp = R._remindPayload(dr[0], { remind: { title: "Owner title" } });
+t("DR icon", dp.brand === "rewards");
+t("DR title", dp.title === "Digital Rewards");
+t("no brand = Sentiv", !R._remindersDue([base], now)[0].brand && !R._remindPayload(R._remindersDue([base], now)[0], {}).brand);
+t("other brand ignored", !R._remindersDue([{ ...base, brand: "evil" }], now)[0].brand);
 console.log(`${ok} ok, ${bad} failed`);
 process.exit(bad ? 1 : 0);

@@ -1124,7 +1124,7 @@ function remindersDue(list, now) {
     const occurs = Date.parse(`${t.day}T00:00:00Z`) - SAST_MS + at * 60e3;
     if (Number(r.created) > occurs) return;
     const link = remindLink(r.link, now);
-    out.push({ id: r.id, text: text.slice(0, 200), time: r.time, repeat: rep, ...(link ? { link, linkLabel: String(r.linkLabel || "").trim().slice(0, 30) || "Open link" } : {}) });
+    out.push({ id: r.id, text: text.slice(0, 200), time: r.time, repeat: rep, ...(link ? { link, linkLabel: String(r.linkLabel || "").trim().slice(0, 30) || "Open link" } : {}), ...(r.brand === "rewards" ? { brand: "rewards" } : {}) });
   });
   return out;
 }
@@ -1142,6 +1142,8 @@ function remindPayload(r, tpls) {
     sticky: true,                       // stays on screen until dealt with
     actions: [{ action: "open", title: "Open Hub" }, { action: "snooze", title: "Done" }],
   }, "remind", tpls, { text: r.text, time: r.time });
+  // brand "rewards": sent as Digital Rewards — DR logo (SW v348+) and "Digital Rewards" as the title.
+  if (r.brand === "rewards") { p.brand = "rewards"; p.title = "Digital Rewards"; }
   if (!r.link) return p;
   // Own link: first button opens it (any SW since v243 honours `links`); `ext` makes a tap on
   // the alert itself open it too (SW v382+; older workers ignore it and open the Hub).
@@ -1215,7 +1217,8 @@ router.post("/remind/test", async (req, res) => {
     if (!subs.length) return res.status(404).json({ error: "turn notifications on for this device first" });
     const link = remindLink(req.body && req.body.link);
     const linkLabel = String((req.body && req.body.linkLabel) || "").trim().slice(0, 30) || "Open link";
-    const out = await sendTo(subs, { ...remindPayload({ id: "test", text, time: "", ...(link ? { link, linkLabel } : {}) }, (await loadTemplates()).tpls), tag: "remind-test" }, { urgency: "high" });
+    const brand = req.body && req.body.brand === "rewards" ? { brand: "rewards" } : {};
+    const out = await sendTo(subs, { ...remindPayload({ id: "test", text, time: "", ...(link ? { link, linkLabel } : {}), ...brand }, (await loadTemplates()).tpls), tag: "remind-test" }, { urgency: "high" });
     res.json({ ok: true, devices: subs.length, ...out });
   } catch (e) {
     res.status(500).json({ error: e.message || "test failed" });
