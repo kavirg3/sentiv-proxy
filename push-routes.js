@@ -1123,16 +1123,30 @@ function remindersDue(list, now) {
     // Set AFTER today's time had already passed? Then it starts next time, not right now.
     const occurs = Date.parse(`${t.day}T00:00:00Z`) - SAST_MS + at * 60e3;
     if (Number(r.created) > occurs) return;
-    out.push({ id: r.id, text: text.slice(0, 200), time: r.time, repeat: rep });
+    const link = remindLink(r.link, now);
+    out.push({ id: r.id, text: text.slice(0, 200), time: r.time, repeat: rep, ...(link ? { link, linkLabel: String(r.linkLabel || "").trim().slice(0, 30) || "Open link" } : {}) });
   });
   return out;
 }
+// A reminder may carry its own link (e.g. Google Calendar). {tomorrow} becomes tomorrow's SAST
+// date as YYYY/MM/DD, so a 21:00 "plan tomorrow" reminder lands on tomorrow's day view.
+function remindLink(raw, now = Date.now()) {
+  if (typeof raw !== "string" || !raw) return "";
+  const tm = sastParts(now + 864e5).day.replace(/-/g, "/");
+  const url = raw.trim().replace(/\{tomorrow\}/g, tm).slice(0, 500);
+  return /^https:\/\/[^\s<>"']+$/i.test(url) ? url : "";
+}
 function remindPayload(r, tpls) {
-  return relabel({
+  const p = relabel({
     ...applyTpl({ title: "Reminder", body: r.text, tag: `remind-${r.id}`, url: `${APP_URL}/` }, "remind", { text: r.text, time: r.time }, tpls),
     sticky: true,                       // stays on screen until dealt with
     actions: [{ action: "open", title: "Open Hub" }, { action: "snooze", title: "Done" }],
   }, "remind", tpls, { text: r.text, time: r.time });
+  if (!r.link) return p;
+  // Own link: first button opens it (any SW since v243 honours `links`); `ext` makes a tap on
+  // the alert itself open it too (SW v382+; older workers ignore it and open the Hub).
+  const done = (p.actions || []).find((a) => a.action === "snooze") || { action: "snooze", title: "Done" };
+  return { ...p, actions: [{ action: "link", title: r.linkLabel || "Open link" }, done], links: { ...(p.links || {}), link: r.link }, ext: r.link };
 }
 const _remindLast = { at: 0, error: "" };
 async function remindSweep(now = Date.now()) {
