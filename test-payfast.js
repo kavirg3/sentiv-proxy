@@ -90,7 +90,7 @@ const srv = app.listen(0, async () => {
   let p = await page(`/i/L1/inv_1/${KEY1}`);
   check("page: opens with the right key", p.status === 200 && /DR-0001/.test(p.html) && /Caf&#233;|Café Sola &amp; Sons/.test(p.html));
   check("page: seller text is escaped", /Digital Rewards &lt;b&gt;/.test(p.html) && !/Digital Rewards <b>/.test(p.html));
-  check("page: shows total, due date and the bank details with the invoice number as reference", /R1 490,00/.test(p.html) && /DUE 01\/01\/2099/.test(p.html) && /62000000001/.test(p.html) && /Reference<\/b>DR-0001/.test(p.html));
+  check("page: shows total, due date and the bank details with the invoice number as reference", /R1 490,00/.test(p.html) && /(DUE|by) 01\/01\/2099/.test(p.html) && /62000000001/.test(p.html) && /Reference<\/(b|span)>DR-0001/.test(p.html));
   const ff = fieldsIn(p.html);
   const names = ff.map(([k]) => k);
   check("page: pay form posts to the PayFast sandbox", /action="https:\/\/sandbox\.payfast\.co\.za\/eng\/process"/.test(p.html));

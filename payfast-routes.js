@@ -207,12 +207,23 @@ button.go{appearance:none;border:0;border-radius:12px;background:var(--brand);co
 .bank{margin-top:16px;padding:16px;border-radius:14px;border:1px dashed var(--line)}.bank b{display:inline-block;min-width:130px;font-weight:600}
 .note{margin-top:18px;white-space:pre-wrap}.bar{display:flex;justify-content:flex-end;margin:0 0 10px}.bar button{border:1px solid var(--line);background:#fff;border-radius:10px;padding:8px 14px;font-size:13px;cursor:pointer}
 .flash{margin:0 0 12px;padding:12px 16px;border-radius:12px;background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46}
-@media (max-width:560px){.card{padding:18px}.two{grid-template-columns:1fr}.right{text-align:left}}
+.inv{padding:0;overflow:hidden}.band{background:radial-gradient(120% 140% at 100% 0%,#6d28d9 0%,#2a1453 45%,#120d22 100%);color:#fff;padding:24px 28px;display:flex;justify-content:space-between;gap:16px;align-items:flex-start;flex-wrap:wrap}
+.mark{display:inline-grid;place-items:center;width:38px;height:38px;border-radius:11px;background:#fff;color:#2a1453;font-weight:800;font-size:14px;flex-shrink:0}
+.lbl{font:600 11px ui-monospace,Menlo,monospace;letter-spacing:.14em;text-transform:uppercase;opacity:.75}.amt{font-size:30px;font-weight:800;letter-spacing:-.01em;margin-top:2px;font-variant-numeric:tabular-nums}
+.band .badge{border-color:rgba(255,255,255,.55);color:#fff;margin-top:8px}.band .badge.paid{background:#16a34a;border-color:#16a34a}.band .badge.over{background:#dc2626;border-color:#dc2626}
+.body{padding:22px 28px 28px}.k{display:block;color:var(--mute);font-size:11px;text-transform:uppercase;letter-spacing:.08em}
+.tag{display:inline-block;font:600 10px ui-monospace,Menlo,monospace;letter-spacing:.06em;text-transform:uppercase;color:#6d28d9;background:#f1eaff;border-radius:5px;padding:1px 6px;margin-left:6px;vertical-align:1px}
+.totbar{margin-top:14px;background:#f6f2ff;border-radius:12px;padding:14px 16px;display:flex;justify-content:space-between;font-weight:700;font-size:17px;font-variant-numeric:tabular-nums}
+.tiles{margin-top:14px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;font-size:14px}.tiles div{background:#faf9fc;border:1px solid var(--line);border-radius:10px;padding:9px 12px;overflow-wrap:anywhere}
+.subt{display:flex;justify-content:flex-end;gap:20px;margin-top:8px;color:var(--mute);font-size:13px}
+@media (max-width:560px){.card{padding:18px}.card.inv{padding:0}.two{grid-template-columns:1fr}.right{text-align:left}.band,.body{padding-left:18px;padding-right:18px}.amt{font-size:26px}.tiles{grid-template-columns:1fr}}
+@media print{.band{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
 @media print{body{background:#fff}.wrap{padding:0}.card{border:0;padding:0}.pay,.bar,.flash{display:none}}
 </style></head><body><div class="wrap">${body}</div></body></html>`;
 }
 const plainPage = (res, status, title, msg) => res.status(status).type("html").send(page(title, `<div class="card"><h1>${esc(title)}</h1><p class="mute">${esc(msg)}</p></div>`));
 
+const initials = (name) => String(name || "DR").split(/\s+/).filter(Boolean).map((w) => w[0]).join("").slice(0, 2).toUpperCase() || "DR";
 function invoiceHtml(req, row, inv, seller, state, justPaid) {
   const lead = row.data; const b = lead.billing || {};
   const lines = (Array.isArray(inv.lines) ? inv.lines : []).filter((l) => l && l.d);
@@ -236,37 +247,39 @@ function invoiceHtml(req, row, inv, seller, state, justPaid) {
 <p class="small mute" style="margin:10px 0 0">${what} Payments are handled by Payfast. We never see your card number.</p></div>`;
     }
     if (hasBank) {
-      pay += `<div class="bank"><div style="font-weight:700;margin-bottom:6px">${configured() ? "Or pay by EFT" : "Pay by EFT"}</div>
-<div><b>Bank</b>${esc(bank.name)}</div><div><b>Account name</b>${esc(bank.holder || sellerName)}</div><div><b>Account number</b>${esc(bank.acc)}</div>
-${bank.branch ? `<div><b>Branch code</b>${esc(bank.branch)}</div>` : ""}${bank.type ? `<div><b>Account type</b>${esc(bank.type)}</div>` : ""}
-<div><b>Reference</b>${esc(inv.no || inv.id)}</div></div>`;
+      // Hub v390 "Brand band": bank details as tiles, the same as the Hub's live preview.
+      const tiles = [["Bank", bank.name], ["Account name", bank.holder || sellerName], ["Account number", bank.acc], ["Branch code", bank.branch], ["Account type", bank.type], ["Reference", inv.no || inv.id]].filter(([, v]) => v);
+      pay += `<div style="margin-top:16px;font-weight:700">${configured() ? "Or pay by EFT" : "Pay by EFT"}</div><div class="tiles">${tiles.map(([k, v]) => `<div><span class="k">${k}</span>${esc(v)}</div>`).join("")}</div>`;
     }
   }
   return page(`${vatOn ? "Tax invoice" : "Invoice"} ${inv.no || ""} — ${sellerName}`, `
 ${justPaid && state !== "paid" ? `<div class="flash">Thank you. Payfast is confirming your payment — this page will show PAID in a minute or two.</div>` : ""}
 ${justPaid && state === "paid" ? `<div class="flash">Thank you — payment received.</div>` : ""}
 <div class="bar"><button onclick="window.print()">Print / save as PDF</button></div>
-<div class="card">
+<div class="card inv">
+  <div class="band">
+    <div style="display:flex;gap:12px;align-items:center;min-width:0"><span class="mark">${esc(initials(sellerName))}</span>
+      <div style="min-width:0"><div style="font-size:17px;font-weight:700;overflow-wrap:anywhere">${esc(sellerName)}</div><div class="lbl">${vatOn ? "Tax invoice" : "Invoice"} ${esc(inv.no || "")}</div></div></div>
+    <div style="text-align:right;margin-left:auto"><div class="lbl">${state === "paid" ? "Paid" : "Amount due"}</div><div class="amt">${rand(inv.total)}</div>
+      ${state === "paid" || state === "void" || state === "overdue" ? badge : `<div class="lbl">by ${esc(dmy(inv.due))}</div>`}</div>
+  </div>
+  <div class="body">
   <div class="top">
-    <div><div style="font-size:18px;font-weight:700">${esc(sellerName)}</div>
-      <div class="small mute">${addr(seller.address)}</div>
-      ${seller.regNo ? `<div class="small mute">Reg no ${esc(seller.regNo)}</div>` : ""}${seller.vatNo && vatOn ? `<div class="small mute">VAT no ${esc(seller.vatNo)}</div>` : ""}
-      ${seller.email ? `<div class="small mute">${esc(seller.email)}</div>` : ""}${seller.phone ? `<div class="small mute">${esc(seller.phone)}</div>` : ""}</div>
-    <div class="right"><h1>${vatOn ? "TAX INVOICE" : "INVOICE"}</h1><div style="font-weight:700;margin-top:4px">${esc(inv.no || "")}</div><div style="margin-top:8px">${badge}</div></div>
-  </div>
-  <div class="two">
-    <div><div class="small mute">BILL TO</div><div style="font-weight:700">${esc(lead.company || "")}</div>
+    <div style="min-width:0"><span class="k">Billed to</span><div style="font-weight:700">${esc(lead.company || "")}</div>
       ${b.name || lead.contact ? `<div>${esc(b.name || lead.contact)}</div>` : ""}<div class="small mute">${addr(b.address || lead.address)}</div>${b.vatNo ? `<div class="small mute">VAT no ${esc(b.vatNo)}</div>` : ""}</div>
-    <div class="right"><div><span class="mute">Invoice date</span> ${esc(dmy(inv.date))}</div><div><span class="mute">Due date</span> ${esc(dmy(inv.due))}</div></div>
+    <div class="right small"><div><span class="mute">Issued</span> ${esc(dmy(inv.date))}</div><div><span class="mute">Due</span> ${esc(dmy(inv.due))}</div>
+      <div class="mute" style="margin-top:6px">${addr(seller.address)}</div>
+      ${seller.regNo ? `<div class="mute">Reg no ${esc(seller.regNo)}</div>` : ""}${seller.vatNo && vatOn ? `<div class="mute">VAT no ${esc(seller.vatNo)}</div>` : ""}
+      ${seller.email ? `<div class="mute">${esc(seller.email)}</div>` : ""}${seller.phone ? `<div class="mute">${esc(seller.phone)}</div>` : ""}</div>
   </div>
-  <table><thead><tr><th>Description</th><th class="n">Amount</th></tr></thead><tbody>
+  <table><tbody>
   ${lines.map((l) => `<tr><td>${esc(l.d)}</td><td class="n">${rand(l.amt)}</td></tr>`).join("")}
   </tbody></table>
-  <table class="tot" style="margin-top:8px"><tbody>
-  ${vatOn ? `<tr><td class="n mute">Subtotal</td><td class="n" style="width:140px">${rand(inv.sub)}</td></tr><tr><td class="n mute">VAT ${esc(inv.vatRate || 15)}%</td><td class="n">${rand(inv.vat)}</td></tr>` : ""}
-  <tr class="big"><td class="n">Total</td><td class="n" style="width:140px">${rand(inv.total)}</td></tr></tbody></table>
+  ${vatOn ? `<div class="subt"><span>Subtotal ${rand(inv.sub)}</span><span>VAT ${esc(inv.vatRate || 15)}% ${rand(inv.vat)}</span></div>` : ""}
+  <div class="totbar"><span>Total</span><span>${rand(inv.total)}</span></div>
   ${pay}
   ${seller.note ? `<div class="note small mute">${esc(seller.note)}</div>` : ""}
+  </div>
 </div>`);
 }
 
@@ -304,15 +317,20 @@ function mailFor(row, inv, seller) {
   const rows = (inv.lines || []).map((l) => `<tr><td style="padding:6px 0;color:#333">${esc(l.d)}</td><td style="padding:6px 0;text-align:right;font-family:monospace;color:#111">${rand(l.amt)}</td></tr>`).join("");
   const html = `<!doctype html><html><body style="margin:0;background:#f4f4f7;font-family:Arial,Helvetica,sans-serif">
 <div style="max-width:560px;margin:0 auto;padding:24px 16px">
-<div style="background:#fff;border-radius:12px;padding:24px">
-<div style="font-size:13px;color:#777;letter-spacing:.06em;text-transform:uppercase">${esc(brand)}</div>
-<div style="font-size:20px;font-weight:bold;color:#111;margin:6px 0 16px">Invoice ${esc(inv.no)} · ${rand(inv.total)}</div>
+<div style="background:#fff;border-radius:12px;overflow:hidden">
+<div style="background:#2a1453;background-image:linear-gradient(135deg,#120d22 0%,#2a1453 55%,#6d28d9 100%);color:#fff;padding:20px 24px">
+<div style="font-size:15px;font-weight:bold">${esc(brand)}</div>
+<div style="font-size:11px;letter-spacing:.14em;text-transform:uppercase;opacity:.75;margin-top:2px">Invoice ${esc(inv.no)}</div>
+<div style="font-size:11px;letter-spacing:.14em;text-transform:uppercase;opacity:.75;margin-top:14px">Amount due</div>
+<div style="font-size:26px;font-weight:bold">${rand(inv.total)}</div>
+<div style="font-size:11px;letter-spacing:.14em;text-transform:uppercase;opacity:.75">by ${esc(dmy(inv.due))}</div></div>
+<div style="padding:22px 24px 24px">
 <p style="font-size:15px;line-height:1.55;color:#222;margin:0 0 18px">${body}</p>
 <table style="width:100%;border-collapse:collapse;border-top:1px solid #eee;border-bottom:1px solid #eee;font-size:14px">${rows}
 <tr><td style="padding:8px 0;font-weight:bold">Total</td><td style="padding:8px 0;text-align:right;font-family:monospace;font-weight:bold">${rand(inv.total)}</td></tr></table>
 <p style="font-size:13px;color:#555;margin:12px 0 20px">Due ${esc(dmy(inv.due))}</p>
 <a href="${esc(link)}" style="display:inline-block;background:#6d28d9;color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:8px">View and pay invoice</a>
-</div></div></body></html>`;
+</div></div></div></body></html>`;
   return { to: String(b.email || lead.email || "").trim(), subject: `Invoice ${inv.no} from ${brand}`, text, html, replyTo: validEmail(seller.email) ? String(seller.email).trim() : "" };
 }
 async function sendMail(m) {
