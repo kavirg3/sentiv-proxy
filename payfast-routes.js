@@ -24,6 +24,10 @@
 //   GET  /api/payfast/i/:leadId/:invId/:key     public invoice page (key = the invoice's secret)
 //   POST /api/payfast/itn                       PayFast's notice (signature + PayFast confirm)
 //   POST /api/payfast/cancel {leadId}           owner only: stop the monthly card charge
+//
+// Hub v388 — repeating monthly invoices: a won deal with `billing.recur.on` gets its next
+// invoice made here on the billing day (billRun, hourly), and the owner's phone is pushed to
+// send it. RW_BILL_RUN_MS sets how often it looks (default 1 hour, 0 = off).
 // ============================================================================
 const express = require("express");
 const crypto = require("crypto");
@@ -272,6 +276,127 @@ function applyPayment(data, pay) {
   return { data: { ...data, invoices, activities: [act, ...(Array.isArray(data.activities) ? data.activities : [])] }, paid: target.id, changed: true };
 }
 
+
+// ---- repeating monthly invoices (Hub v388) ---------------------------------------------------
+// The Hub keeps `lead.billing.recur` = { on, lines: [{ d, amt }], from "YYYY-MM", at }. On the
+// billing day (SAST) this makes the month's invoice — the same shape the Hub makes — when the
+// deal has none for that month yet, notes it on the deal and pushes the owner to send it.
+// Only the current month is ever made: a missed month is not back-billed.
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const monthName = (p) => { const m = /^(\d{4})-(\d{2})$/.exec(String(p || "")); return m ? `${MONTHS[Number(m[2]) - 1]} ${m[1]}` : String(p || ""); };
+const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const sastIso = (ms) => new Date(ms + 2 * 3600e3).toISOString().slice(0, 10);
+const intIn = (v, d, lo, hi) => (v !== "" && v != null && Number.isFinite(Number(v)) ? Math.min(hi, Math.max(lo, Math.round(Number(v)))) : d);
+function sellerOf(b) {
+  b = b && typeof b === "object" ? b : {};
+  return { prefix: typeof b.prefix === "string" ? b.prefix.replace(/[^A-Za-z0-9/-]/g, "").slice(0, 8) : "DR-", nextNo: intIn(b.nextNo, 1, 1, 9999999),
+    terms: intIn(b.terms, 7, 0, 90), day: intIn(b.day, 1, 1, 28), vatOn: b.vatOn === true, vatIncl: b.vatIncl !== false };
+}
+function invTotals(amount, s) {
+  const a = r2(amount);
+  if (!s.vatOn) return { sub: a, vat: 0, total: a, vatRate: 0 };
+  if (s.vatIncl) { const sub = r2(a / 1.15); return { sub, vat: r2(a - sub), total: a, vatRate: 15 }; }
+  const vat = r2(a * 0.15);
+  return { sub: a, vat, total: r2(a + vat), vatRate: 15 };
+}
+function recurOf(data) {
+  const r = data && data.billing && data.billing.recur;
+  if (!r || typeof r !== "object") return { on: false, lines: [], from: "", at: 0 };
+  const lines = (Array.isArray(r.lines) ? r.lines : []).map((l) => ({ d: String((l && l.d) || "").trim().slice(0, 160), amt: r2(String((l && l.amt) || "").replace(/[^\d.]/g, "")) })).filter((l) => l.d && l.amt > 0);
+  return { on: r.on === true && lines.length > 0, lines, from: typeof r.from === "string" ? r.from : "", at: Number(r.at) || 0 };
+}
+const billDay = (data, s) => intIn(data && data.billing && data.billing.day, s.day, 1, 28);
+// Is this deal's invoice for `period` due to be made today?
+function billDue(data, s, today) {
+  if (!data || data.business !== "rewards" || data.stage !== "Closed Won" || data.cancelledAt) return false;
+  if (data.billing && data.billing.off) return false;
+  const r = recurOf(data);
+  if (!r.on) return false;
+  const period = today.slice(0, 7);
+  const dayIso = `${period}-${String(billDay(data, s)).padStart(2, "0")}`;
+  if (today < dayIso) return false;
+  if (r.from && period < r.from) return false;
+  // Switched on after this month's billing day: the first one it makes is next month's.
+  if (r.from === period && r.at && sastIso(r.at) > dayIso) return false;
+  return !invoicesOf(data).some((i) => !i.voidAt && i.kind === "monthly" && i.period === period);
+}
+// The next free number: past the owner's counter and past every number already used.
+function nextSeq(allInvoices, s) {
+  let max = 0;
+  (allInvoices || []).forEach((i) => {
+    const no = String((i && i.no) || "");
+    if (s.prefix && !no.startsWith(s.prefix)) return;
+    const n = Number((no.slice(s.prefix.length).match(/^\d+$/) || [])[0]);
+    if (n > max) max = n;
+  });
+  return Math.max(s.nextNo, max + 1);
+}
+function makeMonthly(data, s, seq, today, nowMs) {
+  const period = today.slice(0, 7);
+  const r = recurOf(data);
+  const lines = r.lines.map((l) => ({ d: l.d.split("{month}").join(monthName(period)).slice(0, 160), amt: l.amt }));
+  const t = invTotals(lines.reduce((a, l) => a + l.amt, 0), s);
+  const due = new Date(`${today}T12:00:00Z`); due.setUTCDate(due.getUTCDate() + s.terms);
+  const recur = data.billing && data.billing.auto === false ? 0 : t.total;
+  return { id: `inv_${nowMs.toString(36)}${crypto.randomBytes(3).toString("hex")}`, key: crypto.randomBytes(16).toString("hex"), no: `${s.prefix}${String(seq).padStart(4, "0")}`,
+    date: today, due: due.toISOString().slice(0, 10), period, kind: "monthly", lines, ...t, recur, at: nowMs, auto: true };
+}
+let _billPush = null;   // tests swap this
+async function tellOwnerInvoice(row, inv) {
+  try {
+    const r0 = await _fetch(`${SB_URL()}/rest/v1/profiles?select=id&role=eq.owner&limit=1`, { headers: svc() });
+    const o = r0.ok ? await r0.json() : [];
+    const owner = o && o[0] && o[0].id;
+    if (!owner) return 0;
+    const r = await _fetch(`${SB_URL()}/rest/v1/push_subscriptions?select=endpoint,p256dh,auth&user_id=eq.${owner}`, { headers: svc() });
+    const subs = r.ok ? await r.json() : [];
+    if (!Array.isArray(subs) || !subs.length) return 0;
+    const hub = env("PUSH_APP_URL").replace(/\/+$/, "") || "https://sentiv-sales-hub.pages.dev";
+    const send = _billPush || require("./weblead-routes")._sendPush;
+    return await send(subs, {
+      title: `Invoice ${inv.no} ready: ${String(row.data.company || "a client").slice(0, 60)}`,
+      body: `${rand(inv.total)} for ${monthName(inv.period)} · ${subActive(row.data) ? "the card on file pays it" : "tap to send it"}`,
+      tag: `rwinv-${inv.id}`, url: `${hub}/?lead=${encodeURIComponent(row.id)}`, leadId: row.id, brand: "rewards",
+      actions: [{ action: "open", title: "Open deal" }],
+    });
+  } catch (e) { console.warn("[payfast] invoice push error", e.message); return 0; }
+}
+let _lastBill = null;
+async function billRun(nowMs = Date.now()) {
+  if (!SB_URL() || !SB_SERVICE()) return { ok: false, made: [], error: "no database" };
+  const today = sastIso(nowMs);
+  const r = await _fetch(`${SB_URL()}/rest/v1/leads?select=id,agent_id,data&data->>business=eq.rewards&data->>stage=eq.Closed%20Won&data->billing->recur->>on=eq.true`, { headers: svc() });
+  if (!r.ok) throw new Error(`leads ${r.status}`);
+  const s = sellerOf(await sellerSettings());
+  const due = ((await r.json()) || []).filter((row) => row && row.data && billDue(row.data, s, today));
+  const made = [];
+  if (due.length) {
+    // Numbers come from every Rewards invoice, not only the repeating ones.
+    const ri = await _fetch(`${SB_URL()}/rest/v1/leads?select=inv:data->invoices&data->>business=eq.rewards&data->>invoices=not.is.null`, { headers: svc() });
+    if (!ri.ok) throw new Error(`invoices ${ri.status}`);
+    const all = ((await ri.json()) || []).flatMap((x) => (Array.isArray(x && x.inv) ? x.inv : []));
+    for (const row of due) {
+      const fresh = await loadLead(row.id);   // read again just before writing
+      if (!fresh || !fresh.data || !billDue(fresh.data, s, today)) continue;
+      const inv = makeMonthly(fresh.data, s, nextSeq(all, s), today, nowMs);
+      const act = { at: nowMs, type: "note", summary: `Invoice ${inv.no} made automatically for ${monthName(inv.period)} — ${rand(inv.total)}` };
+      const data = { ...fresh.data, invoices: [...(Array.isArray(fresh.data.invoices) ? fresh.data.invoices : []), inv], activities: [act, ...(Array.isArray(fresh.data.activities) ? fresh.data.activities : [])] };
+      if (!(await saveLead(fresh, data))) continue;
+      all.push(inv);
+      made.push({ lead: row.id, no: inv.no, total: inv.total });
+      await tellOwnerInvoice(fresh, inv);
+    }
+  }
+  _lastBill = { at: nowMs, made: made.length, ok: true };
+  return { ok: true, made };
+}
+const BILL_MS = intIn(env("RW_BILL_RUN_MS") || 3600e3, 3600e3, 0, 864e5);
+if (BILL_MS > 0) {
+  const tick = () => billRun().catch((e) => { _lastBill = { at: Date.now(), made: 0, ok: false, error: String(e.message || e).slice(0, 120) }; console.warn("[payfast] bill run failed", _lastBill.error); });
+  setTimeout(tick, 120e3).unref();
+  setInterval(tick, BILL_MS).unref();
+}
+
 // ---- routes -------------------------------------------------------------------------------
 // A failed lookup (Supabase or PayFast unreachable) must never take the whole server down:
 // an async route that throws is answered here instead.
@@ -311,6 +436,7 @@ router.get("/health", safe(async (req, res) => {
   const c = cfg();
   const proof = configured() ? await keyProof(req) : {};
   res.json({ ok: configured() && proof.auth !== "refused" && proof.form !== "refused", configured: configured(), sandbox: c.sandbox, ledger: SB_URL() && SB_SERVICE() ? await ledgerUp() : false, ...proof,
+    monthly: _lastBill ? { at: new Date(_lastBill.at).toISOString(), ok: _lastBill.ok, made: _lastBill.made } : null,
     ...(configured() ? {} : { error: "PayFast keys are not set on the server yet." }) });
 }, (res) => res.json({ ok: false, configured: configured(), sandbox: cfg().sandbox, ledger: false })));
 
@@ -405,4 +531,5 @@ router.post("/cancel", safe(async (req, res) => {
 }, (res) => res.status(502).json({ error: "The server could not finish that. Nothing was changed." })));
 
 module.exports = router;
-Object.assign(module.exports, { signForm, signApi, phpEnc, parseItn, itnSignatureOk, applyPayment, nextBillingDate, payFields });
+Object.assign(module.exports, { signForm, signApi, phpEnc, parseItn, itnSignatureOk, applyPayment, nextBillingDate, payFields,
+  billRun, billDue, makeMonthly, nextSeq, recurOf, monthName, _setBillPush: (f) => { _billPush = f; } });
