@@ -28,6 +28,14 @@
 // Hub v388 — repeating monthly invoices: a won deal with `billing.recur.on` gets its next
 // invoice made here on the billing day (billRun, hourly), and the owner's phone is pushed to
 // send it. RW_BILL_RUN_MS sets how often it looks (default 1 hour, 0 = off).
+//
+// Email (Resend's HTTP API — Railway's plan blocks plain SMTP):
+//   RESEND_API_KEY        resend.com → API Keys. Without it nothing is emailed and the owner
+//                         sends by hand as before.
+//   RW_MAIL_FROM          e.g. "Digital Rewards <invoices@digitalrewards.co.za>" — the domain
+//                         must be verified in Resend.
+//   POST /api/payfast/email {leadId, invId}    owner only: email one invoice to the client now
+// The monthly job emails the new invoice by itself unless the deal says billing.recur.email false.
 // ============================================================================
 const express = require("express");
 const crypto = require("crypto");
@@ -277,6 +285,60 @@ function applyPayment(data, pay) {
 }
 
 
+
+// ---- email (Resend) ---------------------------------------------------------------------------
+const mailOn = () => !!(env("RESEND_API_KEY") && /<?[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+>?/.test(env("RW_MAIL_FROM")));
+const validEmail = (e) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(e || "").trim());
+const baseUrl = () => (env("PUBLIC_URL") || (env("RAILWAY_PUBLIC_DOMAIN") ? `https://${env("RAILWAY_PUBLIC_DOMAIN")}` : "")).replace(/\/+$/, "");
+const DEFAULT_SEND = "Hi {name}, here is your {brand} invoice {no} for {period}: {total}, due {due}. View and pay it here: {link}";
+const firstWord = (s) => String(s || "").trim().split(/\s+/)[0] || "";
+function mailFor(row, inv, seller) {
+  const lead = row.data || {}; const b = lead.billing || {};
+  const brand = String(seller.name || "Digital Rewards").slice(0, 80);
+  const link = `${baseUrl()}/api/payfast/i/${encodeURIComponent(row.id)}/${encodeURIComponent(inv.id)}/${encodeURIComponent(inv.key)}`;
+  const map = { name: firstWord(b.name || lead.contact) || "there", company: lead.company || "", brand, no: inv.no || "", period: inv.period ? monthName(inv.period) : "this month", total: rand(inv.total), due: dmy(inv.due), link };
+  const tpl = typeof seller.sendMsg === "string" && seller.sendMsg.trim() ? seller.sendMsg : DEFAULT_SEND;
+  const text = tpl.replace(/\{(\w+)\}/g, (m, k) => (k in map ? map[k] : m));
+  // HTML: the owner's own words, the link made clickable, plus a button and the lines.
+  const body = esc(text).replace(esc(link), `<a href="${esc(link)}" style="color:#6d28d9">${esc(link)}</a>`).replace(/\n/g, "<br>");
+  const rows = (inv.lines || []).map((l) => `<tr><td style="padding:6px 0;color:#333">${esc(l.d)}</td><td style="padding:6px 0;text-align:right;font-family:monospace;color:#111">${rand(l.amt)}</td></tr>`).join("");
+  const html = `<!doctype html><html><body style="margin:0;background:#f4f4f7;font-family:Arial,Helvetica,sans-serif">
+<div style="max-width:560px;margin:0 auto;padding:24px 16px">
+<div style="background:#fff;border-radius:12px;padding:24px">
+<div style="font-size:13px;color:#777;letter-spacing:.06em;text-transform:uppercase">${esc(brand)}</div>
+<div style="font-size:20px;font-weight:bold;color:#111;margin:6px 0 16px">Invoice ${esc(inv.no)} · ${rand(inv.total)}</div>
+<p style="font-size:15px;line-height:1.55;color:#222;margin:0 0 18px">${body}</p>
+<table style="width:100%;border-collapse:collapse;border-top:1px solid #eee;border-bottom:1px solid #eee;font-size:14px">${rows}
+<tr><td style="padding:8px 0;font-weight:bold">Total</td><td style="padding:8px 0;text-align:right;font-family:monospace;font-weight:bold">${rand(inv.total)}</td></tr></table>
+<p style="font-size:13px;color:#555;margin:12px 0 20px">Due ${esc(dmy(inv.due))}</p>
+<a href="${esc(link)}" style="display:inline-block;background:#6d28d9;color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:8px">View and pay invoice</a>
+</div></div></body></html>`;
+  return { to: String(b.email || lead.email || "").trim(), subject: `Invoice ${inv.no} from ${brand}`, text, html, replyTo: validEmail(seller.email) ? String(seller.email).trim() : "" };
+}
+async function sendMail(m) {
+  if (!mailOn()) return { ok: false, error: "Email is not switched on yet (RESEND_API_KEY / RW_MAIL_FROM)." };
+  if (!validEmail(m.to)) return { ok: false, error: "This client has no valid email address." };
+  try {
+    const r = await _fetch("https://api.resend.com/emails", { method: "POST", headers: { Authorization: `Bearer ${env("RESEND_API_KEY")}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ from: env("RW_MAIL_FROM"), to: [m.to], subject: m.subject, text: m.text, html: m.html, ...(m.replyTo ? { reply_to: m.replyTo } : {}) }) });
+    let j = null; try { j = await r.json(); } catch (_) {}
+    if (!r.ok) return { ok: false, error: `The email service answered ${r.status}${j && j.message ? ` — ${String(j.message).slice(0, 160)}` : ""}.` };
+    return { ok: true, id: j && j.id };
+  } catch (e) { return { ok: false, error: "The email service could not be reached." }; }
+}
+// Stamp "sent" on the invoice, on a fresh copy of the deal.
+async function markEmailed(leadId, invId, to, auto) {
+  const fresh = await loadLead(leadId);
+  if (!fresh || !fresh.data) return false;
+  const now = Date.now();
+  const list = Array.isArray(fresh.data.invoices) ? fresh.data.invoices : [];
+  const inv = list.find((i) => i && i.id === invId);
+  if (!inv) return false;
+  const invoices = list.map((i) => (i && i.id === invId ? { ...i, sentAt: i.sentAt || now, sentVia: auto ? "email (auto)" : "email", emailedTo: to, emailedAt: now } : i));
+  const act = { at: now, type: "note", summary: `Invoice ${inv.no || invId} emailed to ${to}${auto ? " automatically" : ""}` };
+  return saveLead(fresh, { ...fresh.data, invoices, activities: [act, ...(Array.isArray(fresh.data.activities) ? fresh.data.activities : [])] });
+}
+
 // ---- repeating monthly invoices (Hub v388) ---------------------------------------------------
 // The Hub keeps `lead.billing.recur` = { on, lines: [{ d, amt }], from "YYYY-MM", at }. On the
 // billing day (SAST) this makes the month's invoice — the same shape the Hub makes — when the
@@ -342,7 +404,7 @@ function makeMonthly(data, s, seq, today, nowMs) {
     date: today, due: due.toISOString().slice(0, 10), period, kind: "monthly", lines, ...t, recur, at: nowMs, auto: true };
 }
 let _billPush = null;   // tests swap this
-async function tellOwnerInvoice(row, inv) {
+async function tellOwnerInvoice(row, inv, emailed) {
   try {
     const r0 = await _fetch(`${SB_URL()}/rest/v1/profiles?select=id&role=eq.owner&limit=1`, { headers: svc() });
     const o = r0.ok ? await r0.json() : [];
@@ -355,7 +417,7 @@ async function tellOwnerInvoice(row, inv) {
     const send = _billPush || require("./weblead-routes")._sendPush;
     return await send(subs, {
       title: `Invoice ${inv.no} ready: ${String(row.data.company || "a client").slice(0, 60)}`,
-      body: `${rand(inv.total)} for ${monthName(inv.period)} · ${subActive(row.data) ? "the card on file pays it" : "tap to send it"}`,
+      body: `${rand(inv.total)} for ${monthName(inv.period)} · ${emailed ? `emailed to ${emailed}` : "tap to send it"}${subActive(row.data) ? " · the card on file pays it" : ""}`,
       tag: `rwinv-${inv.id}`, url: `${hub}/?lead=${encodeURIComponent(row.id)}`, leadId: row.id, brand: "rewards",
       actions: [{ action: "open", title: "Open deal" }],
     });
@@ -367,7 +429,8 @@ async function billRun(nowMs = Date.now()) {
   const today = sastIso(nowMs);
   const r = await _fetch(`${SB_URL()}/rest/v1/leads?select=id,agent_id,data&data->>business=eq.rewards&data->>stage=eq.Closed%20Won&data->billing->recur->>on=eq.true`, { headers: svc() });
   if (!r.ok) throw new Error(`leads ${r.status}`);
-  const s = sellerOf(await sellerSettings());
+  const seller = await sellerSettings();
+  const s = sellerOf(seller);
   const due = ((await r.json()) || []).filter((row) => row && row.data && billDue(row.data, s, today));
   const made = [];
   if (due.length) {
@@ -383,8 +446,17 @@ async function billRun(nowMs = Date.now()) {
       const data = { ...fresh.data, invoices: [...(Array.isArray(fresh.data.invoices) ? fresh.data.invoices : []), inv], activities: [act, ...(Array.isArray(fresh.data.activities) ? fresh.data.activities : [])] };
       if (!(await saveLead(fresh, data))) continue;
       all.push(inv);
-      made.push({ lead: row.id, no: inv.no, total: inv.total });
-      await tellOwnerInvoice(fresh, inv);
+      // Hub v389: email it to the client unless this deal says not to.
+      let emailed = "";
+      const rec = fresh.data.billing && fresh.data.billing.recur;
+      if (mailOn() && !(rec && rec.email === false)) {
+        const m = mailFor({ id: fresh.id, data }, inv, seller);
+        const sent = await sendMail(m);
+        if (sent.ok) { emailed = m.to; await markEmailed(fresh.id, inv.id, m.to, true); }
+        else console.warn(`[payfast] auto email ${inv.no} not sent: ${sent.error}`);
+      }
+      made.push({ lead: row.id, no: inv.no, total: inv.total, emailed });
+      await tellOwnerInvoice(fresh, inv, emailed);
     }
   }
   _lastBill = { at: nowMs, made: made.length, ok: true };
@@ -436,7 +508,7 @@ router.get("/health", safe(async (req, res) => {
   const c = cfg();
   const proof = configured() ? await keyProof(req) : {};
   res.json({ ok: configured() && proof.auth !== "refused" && proof.form !== "refused", configured: configured(), sandbox: c.sandbox, ledger: SB_URL() && SB_SERVICE() ? await ledgerUp() : false, ...proof,
-    monthly: _lastBill ? { at: new Date(_lastBill.at).toISOString(), ok: _lastBill.ok, made: _lastBill.made } : null,
+    monthly: _lastBill ? { at: new Date(_lastBill.at).toISOString(), ok: _lastBill.ok, made: _lastBill.made } : null, mail: mailOn(),
     ...(configured() ? {} : { error: "PayFast keys are not set on the server yet." }) });
 }, (res) => res.json({ ok: false, configured: configured(), sandbox: cfg().sandbox, ledger: false })));
 
@@ -508,6 +580,22 @@ router.post("/itn", express.urlencoded({ extended: false, limit: "64kb", verify:
   done(ok ? "" : `amount mismatch on ${row.id}: ${note}`);
 }, (res) => res.status(503).send("retry")));   // PayFast sends the notice again
 
+router.post("/email", safe(async (req, res) => {
+  if (!mailOn()) return res.status(503).json({ error: "Email is not switched on yet." });
+  if (!(await isOwner(req.sentivUser))) return res.status(403).json({ error: "Only the owner can email invoices." });
+  const b = req.body || {};
+  const row = await loadLead(String(b.leadId || ""));
+  if (!row || !row.data || row.data.business !== "rewards") return res.status(404).json({ error: "That deal isn't on the server yet — wait a few seconds and try again." });
+  if (row.agent_id !== req.sentivUser) return res.status(403).json({ error: "You can only send invoices on your own deals." });
+  const inv = invoicesOf(row.data).find((i) => i.id === String(b.invId || ""));
+  if (!inv) return res.status(404).json({ error: "That invoice isn't on the server yet — wait a few seconds and try again." });
+  if (inv.voidAt) return res.status(400).json({ error: "That invoice is cancelled." });
+  const m = mailFor(row, inv, await sellerSettings());
+  const sent = await sendMail(m);
+  if (!sent.ok) return res.status(validEmail(m.to) ? 502 : 400).json({ error: sent.error });
+  res.json({ ok: true, to: m.to });
+}, (res) => res.status(502).json({ error: "The server could not finish that. Nothing was sent." })));
+
 router.post("/cancel", safe(async (req, res) => {
   if (!configured()) return res.status(503).json({ error: "PayFast keys are not set on the server yet." });
   if (!(await isOwner(req.sentivUser))) return res.status(403).json({ error: "Only the owner can stop a card payment." });
@@ -532,4 +620,4 @@ router.post("/cancel", safe(async (req, res) => {
 
 module.exports = router;
 Object.assign(module.exports, { signForm, signApi, phpEnc, parseItn, itnSignatureOk, applyPayment, nextBillingDate, payFields,
-  billRun, billDue, makeMonthly, nextSeq, recurOf, monthName, _setBillPush: (f) => { _billPush = f; } });
+  billRun, billDue, makeMonthly, nextSeq, recurOf, monthName, mailFor, sendMail, _setBillPush: (f) => { _billPush = f; } });
