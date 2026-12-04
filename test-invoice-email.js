@@ -63,6 +63,7 @@ const srv = app.listen(0, async () => {
     check("text uses the owner's own wording", toA && toA.text.startsWith("Hi Thandi, invoice DR-0004 for January 2027: R1 490,00, due 12/01/2027. Pay here: https://proxy.test/api/payfast/i/A/"), toA && toA.text);
     const invA = db.leads.A.data.invoices[0];
     check("link carries the invoice's own key", toA && toA.text.includes(`/${invA.id}/${invA.key}`));
+    check("email band carries the Digital Rewards logo (v392)", toA && /<img src="https:\/\/digitalrewards\.co\.za\/brand\/png\/dr-logo-horizontal\.png"/.test(toA.html));
     check("html escapes the company / has button", toA && /View and pay invoice/.test(toA.html) && !/<A>/.test(toA.html));
     check("invoice stamped sent (auto)", invA.sentAt > 0 && invA.sentVia === "email (auto)" && invA.emailedTo === "thandi@cafe.test");
     check("activity says emailed", db.leads.A.data.activities.some((a) => /emailed to thandi@cafe.test automatically/.test(a.summary)));

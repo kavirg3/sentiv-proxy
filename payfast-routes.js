@@ -223,6 +223,10 @@ button.go{appearance:none;border:0;border-radius:12px;background:var(--brand);co
 }
 const plainPage = (res, status, title, msg) => res.status(status).type("html").send(page(title, `<div class="card"><h1>${esc(title)}</h1><p class="mute">${esc(msg)}</p></div>`));
 
+// Hub v392: the white Digital Rewards logo in the invoice band (page: inline; email: hosted PNG).
+const LOGO_SVG = (() => { try { return require("fs").readFileSync(require("path").join(__dirname, "dr-logo-white.svg")); } catch (_) { return null; } })();
+const LOGO_PNG = () => env("RW_LOGO_URL") || "https://digitalrewards.co.za/brand/png/dr-logo-horizontal.png";
+const hasLogo = (name) => /digital\s*rewards/i.test(String(name || ""));
 const initials = (name) => String(name || "DR").split(/\s+/).filter(Boolean).map((w) => w[0]).join("").slice(0, 2).toUpperCase() || "DR";
 function invoiceHtml(req, row, inv, seller, state, justPaid) {
   const lead = row.data; const b = lead.billing || {};
@@ -258,8 +262,9 @@ ${justPaid && state === "paid" ? `<div class="flash">Thank you — payment recei
 <div class="bar"><button onclick="window.print()">Print / save as PDF</button></div>
 <div class="card inv">
   <div class="band">
-    <div style="display:flex;gap:12px;align-items:center;min-width:0"><span class="mark">${esc(initials(sellerName))}</span>
-      <div style="min-width:0"><div style="font-size:17px;font-weight:700;overflow-wrap:anywhere">${esc(sellerName)}</div><div class="lbl">${vatOn ? "Tax invoice" : "Invoice"} ${esc(inv.no || "")}</div></div></div>
+    ${hasLogo(sellerName) && LOGO_SVG ? `<div class="logo" style="min-width:0"><img src="data:image/svg+xml;base64,${LOGO_SVG.toString("base64")}" alt="${esc(sellerName)}" style="display:block;height:30px;width:auto;max-width:100%"><div class="lbl" style="margin-top:8px">${vatOn ? "Tax invoice" : "Invoice"} ${esc(inv.no || "")}</div></div>`
+    : `<div style="display:flex;gap:12px;align-items:center;min-width:0"><span class="mark">${esc(initials(sellerName))}</span>
+      <div style="min-width:0"><div style="font-size:17px;font-weight:700;overflow-wrap:anywhere">${esc(sellerName)}</div><div class="lbl">${vatOn ? "Tax invoice" : "Invoice"} ${esc(inv.no || "")}</div></div></div>`}
     <div style="text-align:right;margin-left:auto"><div class="lbl">${state === "paid" ? "Paid" : "Amount due"}</div><div class="amt">${rand(inv.total)}</div>
       ${state === "paid" || state === "void" || state === "overdue" ? badge : `<div class="lbl">by ${esc(dmy(inv.due))}</div>`}</div>
   </div>
@@ -319,8 +324,9 @@ function mailFor(row, inv, seller) {
 <div style="max-width:560px;margin:0 auto;padding:24px 16px">
 <div style="background:#fff;border-radius:12px;overflow:hidden">
 <div style="background:#2a1453;background-image:linear-gradient(135deg,#120d22 0%,#2a1453 55%,#6d28d9 100%);color:#fff;padding:20px 24px">
-<div style="font-size:15px;font-weight:bold">${esc(brand)}</div>
-<div style="font-size:11px;letter-spacing:.14em;text-transform:uppercase;opacity:.75;margin-top:2px">Invoice ${esc(inv.no)}</div>
+${hasLogo(brand) ? `<img src="${esc(LOGO_PNG())}" width="175" height="30" alt="${esc(brand)}" style="display:block;border:0;outline:none;height:30px;width:175px">
+<div style="font-size:11px;letter-spacing:.14em;text-transform:uppercase;opacity:.75;margin-top:8px">Invoice ${esc(inv.no)}</div>` : `<div style="font-size:15px;font-weight:bold">${esc(brand)}</div>
+<div style="font-size:11px;letter-spacing:.14em;text-transform:uppercase;opacity:.75;margin-top:2px">Invoice ${esc(inv.no)}</div>`}
 <div style="font-size:11px;letter-spacing:.14em;text-transform:uppercase;opacity:.75;margin-top:14px">Amount due</div>
 <div style="font-size:26px;font-weight:bold">${rand(inv.total)}</div>
 <div style="font-size:11px;letter-spacing:.14em;text-transform:uppercase;opacity:.75">by ${esc(dmy(inv.due))}</div></div>

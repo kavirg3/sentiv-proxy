@@ -100,6 +100,7 @@ const srv = app.listen(0, async () => {
   check("page: deal + invoice travel with the payment", field(p.html, "custom_str1") === "L1" && field(p.html, "custom_str2") === "inv_1" && field(p.html, "m_payment_id") === "inv_1");
   { const pairs = ff.filter(([k]) => k !== "signature"); check("page: signature matches the fields exactly as sent", field(p.html, "signature") === md5(pairs.map(([k, v]) => `${k}=${phpEnc(v)}`).join("&") + "&passphrase=jt7NOE43FZPn")); }
   check("page: the passphrase is never on the page", !/jt7NOE43FZPn/.test(p.html));
+  check("page: band shows the Digital Rewards logo (v392)", /<div class="logo"[^>]*><img src="data:image\/svg\+xml;base64,/.test(p.html) && !/class="mark"/.test(p.html));
   check("page: wrong key refused", (await page(`/i/L1/inv_1/${KEY2}`)).status === 404);
   check("page: unknown invoice refused", (await page(`/i/L1/inv_9/${KEY1}`)).status === 404);
   check("page: a Sentiv deal has no invoice page", (await page(`/i/L3/inv_s/${KEY2}`)).status === 404);
